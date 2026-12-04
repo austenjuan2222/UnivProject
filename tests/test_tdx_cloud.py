@@ -185,6 +185,8 @@ class CollectTest(unittest.TestCase):
         self.assertFalse(collect.authorized("Bearer y", {"CRON_SECRET": "x"}))
         self.assertFalse(collect.authorized("x", {"CRON_SECRET": "x"}))
         self.assertTrue(collect.authorized("Bearer x", {"CRON_SECRET": "x"}))
+        self.assertTrue(collect.authorized("Bearer z", {"CRON_SECRET": "x", "CRON_SECRET1": "z"}))
+        self.assertFalse(collect.authorized("Bearer ", {"CRON_SECRET1": ""}))
 
     def test_missing_env_refuses(self):
         with self.assertRaises(RuntimeError):

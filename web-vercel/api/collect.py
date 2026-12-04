@@ -21,8 +21,9 @@ VDS = sorted(v["vdid"] for v in json.loads((HERE / "_lib" / "model_bundle.json")
 
 
 def authorized(header: str, env=os.environ) -> bool:
-    secret = env.get("CRON_SECRET", "")
-    return bool(secret) and hmac.compare_digest(header.encode(), f"Bearer {secret}".encode())
+    # CRON_SECRET1：Austen 在 Vercel 另外建的密碼名稱，兩個都認
+    secrets = [s for s in (env.get("CRON_SECRET", ""), env.get("CRON_SECRET1", "")) if s]
+    return any(hmac.compare_digest(header.encode(), f"Bearer {s}".encode()) for s in secrets)
 
 
 def collect(env=os.environ, live_rows=tdx.live_rows, save=store.save) -> dict:
