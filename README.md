@@ -214,6 +214,16 @@ python scripts/forecast_web.py --run-dir ... --data-dir data/processed_28d_32
 - 網頁預設只聽本機；`--host 0.0.0.0` 可給同網路的人看。沒有登入機制，只用標準函式庫的 http.server，適合展示，不適合直接放上網際網路。
 - 模型檔用 `torch.load(..., weights_only=True)` 載入，不會執行檔案裡的程式；需要「昨天同時刻」特徵（lag-day）的模型目前不支援即時預測。
 
+### 雲端版（`web-vercel/`，桌機可關機）
+
+高公局開放資料擋海外連線，Vercel 抓不到，所以雲端版改用交通部 TDX 的國道即時 VD（同樣來自高公局，每分鐘更新）：
+
+- `api/collect.py`：每分鐘被外部排程呼叫一次（要帶 `Authorization: Bearer <CRON_SECRET>`），抓這 32 台的即時資料存進 Upstash Redis，2 小時後自動刪除。必須每分鐘收：5 分鐘平均至少要 3 分鐘的資料，和訓練時相同。
+- `api/forecast.py`：讀最近 75 分鐘、用 numpy 版模型（`_lib/model_bundle.json`）預測；收集不到約 65 分鐘時回「資料累積中」。沒設 Redis 時退回舊做法，經 Cloudflare 通道轉抓桌機。
+- 環境變數：`TDX_CLIENT_ID`、`TDX_CLIENT_SECRET`、`CRON_SECRET`，以及在 Vercel 建立 Upstash Redis 時自動加上的 `KV_REST_API_URL`、`KV_REST_API_TOKEN`。
+- 驗證（2026-12-04）：TDX 與高公局同一分鐘（16:30）的 32 台車速解析結果完全相同（差 0）；numpy 與 torch 模型對 500 組隨機輸入最大差 1.5e-7（標準化單位）；測試見 `tests/test_tdx_cloud.py`。
+- 額度：TDX 每分鐘 5 次（收集用 1 次）；Redis 每分鐘 1 次寫入加最多 1 次讀取（網頁有 60 秒 CDN 快取）。不用 Vercel Blob：免費方案每月只有 2,000 次寫入。
+
 ## 專案結構
 
 ```
