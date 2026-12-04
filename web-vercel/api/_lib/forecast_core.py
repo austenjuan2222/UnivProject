@@ -104,7 +104,8 @@ def predict_all(model, cfg, stats, vds, end, rows):
         s = series.get(v, pd.Series(dtype=float))
         last = s.last_valid_index()
         # TDX 即時資料會跳分鐘，最後一桶常湊不到 3 分鐘；改從最後一個完整的桶往後預測（仍限 STALE_MIN 內）
-        if last is not None and t_end - last <= pd.Timedelta(minutes=STALE_MIN):
+        # 以該桶「結束」時間算資料年紀（18:00 桶涵蓋到 18:04）
+        if last is not None and t_end - (last + pd.Timedelta(minutes=5)) <= pd.Timedelta(minutes=STALE_MIN):
             s = s.loc[:last]
         ok = len(s) and not np.isnan(s.iloc[-1])
         preds = [] if stale else [
