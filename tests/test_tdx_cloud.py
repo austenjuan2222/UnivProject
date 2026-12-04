@@ -167,6 +167,22 @@ class CloudForecastTest(unittest.TestCase):
             self.assertEqual([p["time"] for p in v["preds"]], ["16:30", "16:35", "16:40"])
             self.assertTrue(all(20 < p["kmh"] < 140 for p in v["preds"]), v)
 
+    def test_incomplete_last_bucket_uses_previous_one(self):
+        """TDX 的 DataCollectTime 會跳分鐘：實測 18:05 這桶只收到 18:08、18:09（不到 3 分鐘）。"""
+        r = FakeRedis()
+        now = dt.datetime(2026, 12, 4, 18, 15)
+        start = dt.datetime(2026, 12, 4, 17, 0)
+        skip = {dt.datetime(2026, 12, 4, 18, m) for m in (5, 6, 7, 10, 11, 12, 13, 14)}
+        for k in range(75):
+            t = start + dt.timedelta(minutes=k)
+            if t < now and t not in skip:
+                store.save(minute_rows(t), t, call=r, cfg=1)
+        out = forecast.cloud(1, now=now, load=lambda end, m, cfg: store.load(end, m, call=r, cfg=cfg))
+        self.assertNotIn("error", out)
+        for v in out["vds"]:
+            self.assertEqual(v["last_time"], "18:00", v["vdid"])
+            self.assertEqual([p["time"] for p in v["preds"]], ["18:05", "18:10", "18:15"])
+
     def test_needs_three_minutes_per_bucket(self):
         """每 5 分鐘只收 1 次會湊不出 5 分鐘平均（訓練時要求每桶至少 3 分鐘）。"""
         r = FakeRedis()
