@@ -14,6 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "_lib"))
+import collector  # noqa: E402
 import forecast_core as fc  # noqa: E402
 import store  # noqa: E402
 
@@ -65,7 +66,14 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 - Vercel 規定的名稱
     def do_GET(self):  # noqa: N802
         cfg, cache = store.config(), "public, s-maxage=60, stale-while-revalidate=120"
         try:
-            data = json.dumps(cloud(cfg), ensure_ascii=False).encode("utf-8") if cfg else relay()
+            if cfg:
+                err = collector.self_collect(cfg)  # 排程停了也能靠網頁開著累積資料
+                out = cloud(cfg)
+                if err:
+                    out["collect_error"] = err
+                data = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            else:
+                data = relay()
         except Exception as e:  # noqa: BLE001 - 任何失敗都回錯誤訊息，不快取
             traceback.print_exc()
             msg = {"error": f"{type(e).__name__}，請稍後再試"} if cfg else OFFLINE

@@ -103,6 +103,8 @@ class FakeRedis:
     def __call__(self, cfg, *cmd, **_):
         self.cmds.append(cmd)
         if cmd[0] == "SET":
+            if "NX" in cmd and cmd[1] in self.d:
+                return None
             self.d[cmd[1]] = cmd[2]
             return "OK"
         if cmd[0] == "GET":
@@ -268,6 +270,27 @@ class TokenCacheTest(unittest.TestCase):
         self.run_collect(r, live, minted)
         self.assertEqual(used, ["OLD", "T1"])
         self.assertEqual(r.d[collect.TOKEN_KEY], "T1")
+
+
+class SelfCollectTest(unittest.TestCase):
+    """網頁打開時順便收集：同一分鐘只收一次，失敗不影響預測。"""
+
+    def test_once_per_lock(self):
+        import collector
+        r, runs = FakeRedis(), []
+        self.assertIsNone(collector.self_collect(1, call=r, run=lambda: runs.append(1)))
+        self.assertIsNone(collector.self_collect(1, call=r, run=lambda: runs.append(1)))
+        self.assertEqual(runs, [1])
+        lock = [c for c in r.cmds if c[1] == collector.LOCK_KEY][0]
+        self.assertIn("NX", lock)
+
+    def test_failure_reported_not_raised(self):
+        import collector
+
+        def boom():
+            raise RuntimeError("缺少 Redis 或 TDX 環境變數")
+        d = collector.self_collect(1, call=FakeRedis(), run=boom)
+        self.assertEqual(d["error"], "RuntimeError")
 
 
 class DescribeErrorTest(unittest.TestCase):
