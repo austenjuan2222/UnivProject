@@ -91,7 +91,7 @@ class ParseTest(unittest.TestCase):
                 self.assertIn(b"client_secret=s", data)
                 return b'{"access_token": "T", "expires_in": 86400}'
             return json.dumps({"VDLives": CASES}).encode()
-        rows = tdx.live_rows(["A"], "i", "s", fetch=fake)
+        rows = tdx.live_rows(["A"], tdx.token("i", "s", fetch=fake), fetch=fake)
         self.assertEqual([r["vdid"] for r in rows], ["A"])
         self.assertEqual(seen[1][1]["Authorization"], "Bearer T")
 
@@ -105,6 +105,10 @@ class FakeRedis:
         if cmd[0] == "SET":
             self.d[cmd[1]] = cmd[2]
             return "OK"
+        if cmd[0] == "GET":
+            return self.d.get(cmd[1])
+        if cmd[0] == "DEL":
+            return int(self.d.pop(cmd[1], None) is not None)
         if cmd[0] == "MGET":
             return [self.d.get(k) for k in cmd[1:]]
         raise AssertionError(cmd)
@@ -223,12 +227,67 @@ class CollectTest(unittest.TestCase):
     def test_collects_and_saves(self):
         saved = []
         env = {"KV_REST_API_URL": "https://x", "KV_REST_API_TOKEN": "t", "TDX_CLIENT_ID": "i", "TDX_CLIENT_SECRET": "s"}
-        out = collect.collect(env, live_rows=lambda vds, i, s: tdx.parse_live({"VDLives": CASES}, {"A", "C"}),
-                              save=lambda rows, now, cfg: saved.append((rows, cfg)))
+        out = collect.collect(env, live_rows=lambda vds, tok: tdx.parse_live({"VDLives": CASES}, {"A", "C"}),
+                              save=lambda rows, now, cfg: saved.append((rows, cfg)), call=FakeRedis(),
+                              fetch_token=lambda i, s: "T")
         self.assertEqual(out["rows"], 2)
         self.assertEqual(out["with_speed"], 1)
         self.assertEqual(saved[0][1], ("https://x", "t"))
         self.assertEqual(len(collect.VDS), 32)
+
+
+class TokenCacheTest(unittest.TestCase):
+    """TDX token 有效一天：每分鐘重要 token 會吃掉額度，改存 Redis 重用。"""
+    ENV = {"KV_REST_API_URL": "https://x", "KV_REST_API_TOKEN": "t", "TDX_CLIENT_ID": "i", "TDX_CLIENT_SECRET": "s"}
+
+    def run_collect(self, r, live, minted):
+        def mint(i, s):
+            minted.append(1)
+            return f"T{len(minted)}"
+        return collect.collect(self.ENV, live_rows=live, save=lambda *a, **k: None, call=r, fetch_token=mint)
+
+    def test_token_reused_across_minutes(self):
+        r, minted, used = FakeRedis(), [], []
+        for _ in range(5):
+            self.run_collect(r, lambda vds, tok: used.append(tok) or [], minted)
+        self.assertEqual(len(minted), 1)
+        self.assertEqual(used, ["T1"] * 5)
+        sets = [c for c in r.cmds if c[0] == "SET" and c[1] == collect.TOKEN_KEY]
+        self.assertLess(int(sets[0][4]), 86400)
+
+    def test_expired_token_refreshed_once(self):
+        import urllib.error
+        r, minted, used = FakeRedis(), [], []
+        r.d[collect.TOKEN_KEY] = "OLD"
+
+        def live(vds, tok):
+            used.append(tok)
+            if tok == "OLD":
+                raise urllib.error.HTTPError(tdx.LIVE_URL, 401, "Unauthorized", {}, None)
+            return []
+        self.run_collect(r, live, minted)
+        self.assertEqual(used, ["OLD", "T1"])
+        self.assertEqual(r.d[collect.TOKEN_KEY], "T1")
+
+
+class DescribeErrorTest(unittest.TestCase):
+    """失敗原因要看得出是哪一步、HTTP 幾號，但不能洩漏網址參數或密鑰。"""
+
+    def test_http_error(self):
+        import io
+        import urllib.error
+        e = urllib.error.HTTPError(tdx.TOKEN_URL + "?client_secret=zzz", 429, "Too Many", {},
+                                   io.BytesIO(b'{"message":"API rate limit exceeded"}'))
+        d = collect.describe(e)
+        self.assertEqual(d["status"], 429)
+        self.assertEqual(d["host"], "tdx.transportdata.tw")
+        self.assertIn("rate limit", d["detail"])
+        self.assertNotIn("zzz", json.dumps(d))
+
+    def test_other_error(self):
+        d = collect.describe(RuntimeError("Redis：ERR max requests limit exceeded"))
+        self.assertEqual(d["error"], "RuntimeError")
+        self.assertIn("max requests", d["detail"])
 
 
 if __name__ == "__main__":

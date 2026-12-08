@@ -76,7 +76,6 @@ def parse_live(doc, keep) -> list[dict]:
     return [parse_vd(x) for x in lives if x.get("VDID") in keep]
 
 
-def live_rows(vds, client_id: str, secret: str, fetch=http) -> list[dict]:
-    tok = token(client_id, secret, fetch)
+def live_rows(vds, tok: str, fetch=http) -> list[dict]:
     body = fetch(live_url(vds), None, {"Authorization": "Bearer " + tok})
     return parse_live(json.loads(body), set(vds))
