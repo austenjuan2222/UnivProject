@@ -2,7 +2,7 @@
 
 要每分鐘呼叫一次（5 分鐘平均至少要 3 分鐘的資料，和訓練時一致）。
 必須帶 Authorization: Bearer <CRON_SECRET>，避免任何人都能觸發、耗掉 TDX 額度。
-收集核心在 _lib/collector.py（/api/forecast 被打開時也會順便收）。
+收集核心在 _lib/collector.py。
 """
 import hmac
 import json

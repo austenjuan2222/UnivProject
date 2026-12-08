@@ -1,4 +1,4 @@
-"""收集核心：TDX 即時 VD → Redis。cron 打 /api/collect、或網頁打 /api/forecast 時都會用。"""
+"""收集核心：TDX 即時 VD → Redis。由 /api/collect（外部排程每分鐘打）使用。"""
 import json
 import os
 import urllib.error
@@ -10,7 +10,6 @@ import tdx
 from forecast_core import taipei_now
 
 VDS = sorted(v["vdid"] for v in json.loads((Path(__file__).resolve().parent / "model_bundle.json").read_text(encoding="utf-8"))["vds"])
-LOCK_KEY = "collect:lock"
 
 
 TOKEN_KEY = "tdx:token"
@@ -55,13 +54,3 @@ def collect(env=os.environ, live_rows=tdx.live_rows, save=store.save, call=store
     return {"ok": True, "rows": len(rows), "with_speed": sum(r["speed"] is not None for r in rows),
             "data_time": max((r["time"] for r in rows), default=None)}
 
-
-def self_collect(cfg, call=store.call, run=collect) -> dict | None:
-    """排程停了也能累積：網頁被打開時順便收，每 55 秒最多一次（Redis 鎖）；失敗只回原因，不影響預測。"""
-    if call(cfg, "SET", LOCK_KEY, "1", "NX", "EX", "55") != "OK":
-        return None
-    try:
-        run()
-        return None
-    except Exception as e:  # noqa: BLE001
-        return describe(e)

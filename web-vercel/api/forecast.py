@@ -1,7 +1,7 @@
 """Vercel 函式：GET /api/forecast → 32 台 VD 的即時預測（JSON）。
 
-有設 Redis（KV_REST_API_URL／TOKEN）時走雲端版：讀 collect.py 每分鐘從 TDX 收的資料，numpy 模型自己算，桌機可關機。
-沒設時沿用舊做法：讀 GitHub 上的 tunnel.json 取得桌機 Cloudflare 通道網址，轉抓桌機的 /api/forecast。
+先試桌機：讀 GitHub 上的 tunnel.json 取得桌機 Cloudflare 通道網址，轉抓桌機的 /api/forecast
+（桌機直接抓高公局，不用 TDX 金鑰）。桌機通道沒開時，有設 Redis 就改用雲端版（collect.py 從 TDX 收的資料）。
 CDN 快取 60 秒。
 """
 import json
@@ -14,7 +14,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "_lib"))
-import collector  # noqa: E402
 import forecast_core as fc  # noqa: E402
 import store  # noqa: E402
 
@@ -56,28 +55,32 @@ def cloud(cfg, now=None, load=store.load) -> dict:
     r = fc.predict_all(MODEL, CFG, STATS, VDS, now, rows)
     if not any(v["preds"] for v in r["vds"]) and got < NEED_MIN:
         msg = (f"資料累積中：已收集 {got} 分鐘，約 {NEED_MIN - got} 分鐘後開始預測" if got
-               else "資料累積中：還沒收到任何資料（每分鐘收集的排程可能還沒設定）")
+               else "目前沒有即時資料：還沒收到任何資料（TDX 資料來源暫停中，桌機展示通道也沒有開）")
         return {"error": msg, "accumulating": True, "minutes": got, "end": r["end"]}
     r["source"] = "TDX"
     return r
 
 
+def respond(cfg, relay=relay, cloud=cloud) -> tuple[bytes, str]:
+    """桌機通道優先；不通時有 Redis 就用雲端版。回傳（內容, Cache-Control）。"""
+    ok = "public, s-maxage=60, stale-while-revalidate=120"
+    try:
+        return relay(), ok
+    except Exception:  # noqa: BLE001 - 桌機關機或通道沒開是常態，不印 traceback
+        pass
+    try:
+        if not cfg:
+            raise RuntimeError("沒有雲端資料來源")
+        return json.dumps(cloud(cfg), ensure_ascii=False).encode("utf-8"), ok
+    except Exception as e:  # noqa: BLE001 - 任何失敗都回錯誤訊息，不快取
+        traceback.print_exc()
+        msg = {"error": f"{type(e).__name__}，請稍後再試"} if cfg else OFFLINE
+        return json.dumps(msg, ensure_ascii=False).encode("utf-8"), "no-store"
+
+
 class handler(BaseHTTPRequestHandler):  # noqa: N801 - Vercel 規定的名稱
     def do_GET(self):  # noqa: N802
-        cfg, cache = store.config(), "public, s-maxage=60, stale-while-revalidate=120"
-        try:
-            if cfg:
-                err = collector.self_collect(cfg)  # 排程停了也能靠網頁開著累積資料
-                out = cloud(cfg)
-                if err:
-                    out["collect_error"] = err
-                data = json.dumps(out, ensure_ascii=False).encode("utf-8")
-            else:
-                data = relay()
-        except Exception as e:  # noqa: BLE001 - 任何失敗都回錯誤訊息，不快取
-            traceback.print_exc()
-            msg = {"error": f"{type(e).__name__}，請稍後再試"} if cfg else OFFLINE
-            data, cache = json.dumps(msg, ensure_ascii=False).encode("utf-8"), "no-store"
+        data, cache = respond(store.config())
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", cache)

@@ -48,5 +48,23 @@ class CloudTest(unittest.TestCase):
             cloud.relay(lambda u, t: pages[u])
 
 
+class RespondOrderTest(unittest.TestCase):
+    """桌機通道優先（不用 TDX）；通道不通才用雲端 Redis；兩者都沒有回離線訊息。"""
+
+    def test_desktop_first(self):
+        data, cache = cloud.respond(1, relay=lambda: b'{"vds": []}', cloud=lambda c: self.fail("不該用雲端"))
+        self.assertEqual(data, b'{"vds": []}')
+        self.assertIn("s-maxage", cache)
+
+    def test_falls_back_to_cloud(self):
+        def dead():
+            raise OSError("通道沒開")
+        data, _ = cloud.respond(1, relay=dead, cloud=lambda c: {"vds": [], "source": "TDX"})
+        self.assertEqual(json.loads(data)["source"], "TDX")
+        data, cache = cloud.respond(None, relay=dead, cloud=lambda c: self.fail("沒有 Redis"))
+        self.assertEqual(json.loads(data), cloud.OFFLINE)
+        self.assertEqual(cache, "no-store")
+
+
 if __name__ == "__main__":
     unittest.main()
