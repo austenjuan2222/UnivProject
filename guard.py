@@ -678,6 +678,9 @@ class GuardedStrategy(Strategy):
             # 內層只用來彙整指標（它對遮罩後參數的平均沒有意義，直接丟掉）
             _, metrics = self.inner.aggregate_train(server_round, kept)
             return arrays, metrics
+        if hasattr(self.inner, "num_sampled_clients"):
+            # client-level DP 的雜訊是 σ·C／人數：被擋掉的回覆不在平均裡，照原定人數算雜訊會讓實際 σ 變小、ε 低估
+            self.inner.num_sampled_clients = len(kept)
         return self.inner.aggregate_train(server_round, kept)
 
     def _seal_pair(self, pid: int):

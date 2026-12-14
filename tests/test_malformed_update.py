@@ -259,5 +259,36 @@ class MetricKeysetTest(unittest.TestCase):
         self.assertEqual(self.stats["n_eval_rejected"], 1)
 
 
+class ClientDpCalibrationTest(unittest.TestCase):
+    """client-level DP 的雜訊是 σ·C／人數：閘道剔掉一半回覆後，平均裡每台的影響加倍，雜訊也要照實際人數算。"""
+    def test_noise_uses_accepted_count_not_planned_count(self):
+        from unittest import mock
+        from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
+        from flwr.serverapp.strategy import dp_fixed_clipping
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        keys = {p: bytes([p + 1]) * 32 for p in range(4)}
+        dp = DifferentialPrivacyServerSideFixedClipping(Inner(), noise_multiplier=1.0, clipping_norm=1.0,
+                                                        num_sampled_clients=4)
+        g = GuardedStrategy(dp, None, keys)
+        g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
+
+        def reply(pid, value=1.0):
+            c = RecordDict({"arrays": ArrayRecord({"s": Array(np.full(2, value, np.float32))}),
+                            "metrics": MetricRecord({"partition-id": pid, "num-examples": 10, "round": 1})})
+            attach_update_tag(c, keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+        seen = []
+        real = dp_fixed_clipping.compute_stdv
+        with mock.patch.object(dp_fixed_clipping, "compute_stdv",
+                               side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
+            g.aggregate_train(1, [reply(0), reply(1), reply(2, np.nan), reply(3, np.nan)])  # 兩份被閘道擋掉
+        self.assertEqual(seen, [2])
+
+
 if __name__ == "__main__":
     unittest.main()
