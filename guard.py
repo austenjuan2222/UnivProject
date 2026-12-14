@@ -678,9 +678,16 @@ class GuardedStrategy(Strategy):
             # 內層只用來彙整指標（它對遮罩後參數的平均沒有意義，直接丟掉）
             _, metrics = self.inner.aggregate_train(server_round, kept)
             return arrays, metrics
+        if self._global:
+            # 簽章與閘道都依名稱比對，DP 裁剪與聚合卻依位置：照全域模型的鍵順序重排
+            for m in kept:
+                a = m.content["arrays"]
+                m.content["arrays"] = ArrayRecord({k: a[k] for k in self._global})
         if hasattr(self.inner, "num_sampled_clients"):
-            # client-level DP 的雜訊是 σ·C／人數：被擋掉的回覆不在平均裡，照原定人數算雜訊會讓實際 σ 變小、ε 低估
-            self.inner.num_sampled_clients = len(kept)
+            # client-level DP 的雜訊是 σ·C／n，前提是等權平均。FedAvg 依筆數加權，敏感度是 C×最大權重：
+            # n 取「總筆數／最大筆數」（等權時就是採用人數）。被擋掉的回覆不在平均裡，也不能照原定人數算
+            w = [float(m.content["metrics"]["num-examples"]) for m in kept]
+            self.inner.num_sampled_clients = sum(w) / max(w)
         return self.inner.aggregate_train(server_round, kept)
 
     def _seal_pair(self, pid: int):

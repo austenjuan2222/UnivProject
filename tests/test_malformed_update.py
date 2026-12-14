@@ -289,6 +289,45 @@ class ClientDpCalibrationTest(unittest.TestCase):
             g.aggregate_train(1, [reply(0), reply(1), reply(2, np.nan), reply(3, np.nan)])  # 兩份被閘道擋掉
         self.assertEqual(seen, [2])
 
+    def _dp_guard(self, n_vd):
+        from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        self.keys = {p: bytes([p + 1]) * 32 for p in range(n_vd)}
+        dp = DifferentialPrivacyServerSideFixedClipping(Inner(), noise_multiplier=1.0, clipping_norm=1.0,
+                                                        num_sampled_clients=n_vd)
+        g = GuardedStrategy(dp, None, self.keys)
+        g.configure_train(1, ArrayRecord({"a": Array(np.zeros(2, np.float32)), "b": Array(np.zeros(3, np.float32))}),
+                          ConfigRecord(), None)
+        return g
+
+    def _reply(self, pid, n=10, order=("a", "b")):
+        vals = {"a": np.full(2, 0.1, np.float32), "b": np.full(3, 0.1, np.float32)}
+        c = RecordDict({"arrays": ArrayRecord({k: Array(vals[k]) for k in order}),
+                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n, "round": 1})})
+        attach_update_tag(c, self.keys[pid], 1, pid)
+        return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+    def test_reordered_array_keys_do_not_break_dp_clipping(self):
+        # 簽章依名稱排序、閘道依名稱比對，DP 包裝器卻依位置裁剪：只重排鍵（不同形狀）會讓相減當掉
+        g = self._dp_guard(3)
+        arrays, _ = g.aggregate_train(1, [self._reply(0), self._reply(1, order=("b", "a")), self._reply(2)])
+        self.assertEqual(list(arrays.keys()), ["a", "b"])
+
+    def test_unequal_weights_calibrate_noise_to_largest_weight(self):
+        # FedAvg 依樣本數加權：10／90 時第二台佔 0.9，敏感度是 C×0.9，雜訊不能照等權的 C／2 算
+        from unittest import mock
+        from flwr.serverapp.strategy import dp_fixed_clipping
+        g, seen = self._dp_guard(2), []
+        real = dp_fixed_clipping.compute_stdv
+        with mock.patch.object(dp_fixed_clipping, "compute_stdv",
+                               side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
+            g.aggregate_train(1, [self._reply(0, n=10), self._reply(1, n=90)])
+        self.assertAlmostEqual(seen[0], 100 / 90)
+
 
 if __name__ == "__main__":
     unittest.main()
