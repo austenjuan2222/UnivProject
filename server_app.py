@@ -13,15 +13,14 @@ from pathlib import Path
 import torch
 from flwr.app import ArrayRecord, ConfigRecord, Context, MetricRecord
 from flwr.serverapp import Grid, ServerApp
-from flwr.serverapp.strategy import (DifferentialPrivacyServerSideAdaptiveClipping,
-                                     DifferentialPrivacyServerSideFixedClipping)
+from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping
 
 from data import load_client_arrays, n_calendar
 from guard import CollusionFilter, GuardedStrategy, ValidationFilter
 from secagg import load_agreement_pubs, load_server_agreement_key, provision_agreement_keys
 from security import key_expiry, load_server_secrets, load_vd_verify_keys, provision_keys
 from privacy import client_level_epsilon
-from robust_agg import make_strategy
+from robust_agg import AdaptiveClipping, make_strategy
 from results_log import RunLogger, make_run_name
 from task import JAM_KMH, TrafficModel, jam_scorer, set_seed
 
@@ -125,7 +124,14 @@ def main(grid: Grid, context: Context) -> None:
                      "adaptive": bool(cfg.get("client-dp-adaptive", False)),
                      "epsilon": client_level_epsilon(cl_sigma, num_rounds, float(cfg["target-delta"]), q),
                      "delta": float(cfg["target-delta"])}
-        print(f"client-level DP：σ={cl_sigma}、C={cl_clip}，{num_rounds} 輪後 ε={client_dp['epsilon']:.2f}")
+        if str(cfg.get("aggregator", "fedavg")) != "fedavg":
+            # 雜訊按「平均」的敏感度 C／n 校準；中位數、Krum 換掉一台可移動到 C（n 倍），截尾平均也大於 C／n：ε 不成立。
+            # 這種組合只當「裁剪防禦」用，不宣稱 client-level 隱私
+            client_dp["epsilon"] = None
+            client_dp["epsilon_note"] = "aggregator 不是 fedavg，client-level ε 不成立（只有裁剪效果）"
+            print(f"client-level 裁剪：σ={cl_sigma}、C={cl_clip}；{client_dp['epsilon_note']}")
+        else:
+            print(f"client-level DP：σ={cl_sigma}、C={cl_clip}，{num_rounds} 輪後 ε={client_dp['epsilon']:.2f}")
 
     run_dir = Path(str(cfg["results-dir"])) / make_run_name(cfg)
     logger = RunLogger(run_dir, cfg, extra={
@@ -155,7 +161,7 @@ def main(grid: Grid, context: Context) -> None:
     if client_dp and client_dp["adaptive"]:
         # 自適應裁剪（Andrew et al. 2021）：每輪依「被裁剪的 client 比例」調整裁剪值，目標中位數；
         # 計數查詢也加噪，Flower 會調高更新量的雜訊讓總隱私等同 noise_multiplier，ε 計算不變。
-        strategy = DifferentialPrivacyServerSideAdaptiveClipping(
+        strategy = AdaptiveClipping(
             strategy, noise_multiplier=cl_sigma, num_sampled_clients=n_train,
             initial_clipping_norm=cl_clip)
     elif client_dp:

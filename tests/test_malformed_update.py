@@ -304,8 +304,8 @@ class ClientDpCalibrationTest(unittest.TestCase):
                           ConfigRecord(), None)
         return g
 
-    def _reply(self, pid, n=10, order=("a", "b")):
-        vals = {"a": np.full(2, 0.1, np.float32), "b": np.full(3, 0.1, np.float32)}
+    def _reply(self, pid, n=10, order=("a", "b"), v=0.1):
+        vals = {"a": np.full(2, v, np.float32), "b": np.full(3, v, np.float32)}
         c = RecordDict({"arrays": ArrayRecord({k: Array(vals[k]) for k in order}),
                         "metrics": MetricRecord({"partition-id": pid, "num-examples": n, "round": 1})})
         attach_update_tag(c, self.keys[pid], 1, pid)
@@ -316,6 +316,16 @@ class ClientDpCalibrationTest(unittest.TestCase):
         g = self._dp_guard(3)
         arrays, _ = g.aggregate_train(1, [self._reply(0), self._reply(1, order=("b", "a")), self._reply(2)])
         self.assertEqual(list(arrays.keys()), ["a", "b"])
+
+    def test_zero_norm_update_does_not_abort_dp_round(self):
+        # Flower 的裁剪算 C／範數：送回原封不動的全域模型（或 1e-30 這種平方後下溢的差值）會除以零、整輪中止
+        for v in (0.0, 1e-30):
+            g = self._dp_guard(3)
+            stats = {}
+            g.on_round = lambda r, st: stats.update(st)
+            arrays, _ = g.aggregate_train(1, [self._reply(0), self._reply(1, v=v), self._reply(2)])
+            self.assertIsNotNone(arrays, v)
+            self.assertEqual(stats["n_rejected"], 1)
 
     def test_unequal_weights_calibrate_noise_to_largest_weight(self):
         # FedAvg 依樣本數加權：10／90 時第二台佔 0.9，敏感度是 C×0.9，雜訊不能照等權的 C／2 算

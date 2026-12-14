@@ -16,6 +16,7 @@ from typing import Callable, Iterable
 
 import numpy as np
 from flwr.app import Array, ArrayRecord, ConfigRecord, Message, MetricRecord, RecordDict
+from flwr.common.differential_privacy import get_norm
 from flwr.serverapp import Grid
 from flwr.serverapp.strategy import Strategy
 
@@ -622,6 +623,11 @@ class GuardedStrategy(Strategy):
         same_keys = _majority_keyset(_this_round(kept, server_round))
         stats["n_rejected"] += len(kept) - len(same_keys)
         kept = same_keys
+        if hasattr(self.inner, "clipping_norm") and self._global:
+            # Flower 裁剪算 C／範數（同樣的 float32 算法）：送回原封不動的全域模型、或平方後下溢的差值，會除以零讓整輪中止
+            nz = [m for m in kept if get_norm([m.content["arrays"][k].numpy() - self._global[k] for k in self._global]) > 0]
+            stats["n_rejected"] += len(kept) - len(nz)
+            kept = nz
         if self.secure_agg_clients:
             ok = [m for m in kept if _secagg_metrics_ok(m.content)]
             stats["n_rejected"] += len(kept) - len(ok)  # 和 HMAC 不符一樣算被拒絕（復原規則會依此決定能不能交出種子）
