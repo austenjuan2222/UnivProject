@@ -95,6 +95,9 @@ class RunLoggerTest(unittest.TestCase):
             log.on_eval([ev, {**ev, "partition-id": 1, "mae-kmh": [3.0]}, {**ev, "partition-id": 2, "num-examples": "5"}])
             log.on_train([{**good, "round": 2, "diverged": float("nan")}, {**good, "round": 2, "dp-steps": float("inf")}])
             log.on_eval([{**ev, "round": 2, "ft-diverged": float("nan")}])
+            # 誠實 VD 都斷線、只剩自報 0 筆測試資料的回覆：本地 MAE 沒有分母，略過而不是除以零
+            agg = log.on_train([{**good, "round": 3, "num-test": 0, "local-mae-kmh": 1.0}])
+            self.assertNotIn("local_mae_kmh", agg)
 
     def test_incomplete_replies_are_skipped_not_crash(self):
         # 可用性：VD 少送欄位或送負的 MSE，不能讓紀錄程式（進而整個伺服器）當掉

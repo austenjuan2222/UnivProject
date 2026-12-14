@@ -115,13 +115,13 @@ class SelfMaskRoundTest(unittest.TestCase):
                                                                     "secagg-frac-bits": frac, **(extra or {})})}),
                        reply_to=sent)
 
-    def _run(self, replies, self_mask=True):
+    def _run(self, replies, self_mask=True, frac=12):
         class Inner:
             def aggregate_train(self, rnd, kept):
                 return None, MetricRecord({})
         stats, calls = {}, []
         g = GuardedStrategy(Inner(), None, None, secure_agg_clients=3, secagg_self_mask=self_mask,
-                            on_round=lambda r, st: stats.update(st))
+                            secagg_frac_bits=frac, on_round=lambda r, st: stats.update(st))
         g._recover = lambda rnd, kept: calls.append(len(kept)) or {0: {}, 1: {}}
         arrays, _ = g.aggregate_train(1, replies)
         return arrays, stats, calls
@@ -151,6 +151,15 @@ class SelfMaskRoundTest(unittest.TestCase):
             arrays, stats, _ = self._run([self._reply(0, [1.0]), self._reply(1, [3.0], **kw), self._reply(2, [2.0])])
             self.assertIsNone(arrays)
             self.assertEqual(stats["secagg_failed"], 1)
+
+    def test_supported_negative_frac_bits_is_accepted(self):
+        # 伺服器接受 -8～bits-2：負的小數位數是合法設定，閘道不能把誠實回覆全拒
+        for frac in (-8, -1, 0):
+            with self.subTest(frac=frac):
+                arrays, stats, calls = self._run([self._reply(p, [1.0], frac=frac) for p in range(3)], frac=frac)
+                self.assertEqual(calls, [3])
+                self.assertIsNotNone(arrays)
+                self.assertEqual(stats["secagg_failed"], 0)
 
     def test_bad_secagg_metrics_are_rejected_without_crashing(self):
         # Codex 第 2 回合：持合法金鑰的 VD 把安全聚合指標設成 NaN、inf、列表或非整數，以前在 int(float()) 拋例外、整輪當掉

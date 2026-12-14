@@ -136,8 +136,9 @@ def _secagg_metrics_ok(c: RecordDict) -> bool:
     """安全聚合指標有 HMAC，但持合法金鑰的 VD 可簽 NaN、列表、31.5、1e308：之後 int(float()) 或加總溢位會讓整輪當掉，先擋。
     這些欄位都是非負整數（self-tag 是 48 位元雜湊），2^53 以內 float 也表示得精確。"""
     m = c["metrics"]
+    # frac-bits 是唯一可以為負的（伺服器接受 -8～bits-2），其餘都是非負
     return all(k not in m or (isinstance(m[k], (int, float)) and math.isfinite(m[k]) and float(m[k]).is_integer()
-                              and 0 <= m[k] <= 2**53)
+                              and (-8 if k == "secagg-frac-bits" else 0) <= m[k] <= 2**53)
                for k in _SECAGG_INT_METRICS)
 
 
