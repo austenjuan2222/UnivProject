@@ -203,5 +203,44 @@ class MalformedUpdateTest(unittest.TestCase):
         self.assertEqual(got, [1])
 
 
+class MetricKeysetTest(unittest.TestCase):
+    """真正的 FedAvg 要求所有回覆指標鍵相同，否則拋例外讓整次訓練中止：合法簽章多一個或少一個欄位的回覆要先擋掉。"""
+    def setUp(self):
+        from flwr.serverapp.strategy import FedAvg
+        self.keys = {p: bytes([p + 1]) * 32 for p in range(3)}
+        self.stats = {}
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        self.g = GuardedStrategy(Inner(), None, dict(self.keys), on_round=lambda r, s: self.stats.update(s))
+        self.g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
+
+    def reply(self, pid, extra=None, drop=()):
+        m = {"partition-id": pid, "num-examples": 10, "train-loss": 1.0, **(extra or {})}
+        for k in drop:
+            m.pop(k)
+        c = RecordDict({"arrays": ArrayRecord({"s": Array(np.ones(2, np.float32))}), "metrics": MetricRecord(m)})
+        attach_update_tag(c, self.keys[pid], 1, pid)
+        return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+    def test_extra_or_missing_train_metric_key_is_rejected(self):
+        for bad in (self.reply(1, extra={"extra": 1}), self.reply(1, drop=("train-loss",))):
+            arrays, _ = self.g.aggregate_train(1, [self.reply(0), bad, self.reply(2)])
+            self.assertIsNotNone(arrays)
+            self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_extra_eval_metric_key_is_dropped(self):
+        def ev(pid, **extra):
+            c = RecordDict({"metrics": MetricRecord({"partition-id": pid, "num-examples": 10, "mae-kmh": 1.0, **extra})})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        out = self.g.aggregate_evaluate(1, [ev(0), ev(1, extra=1), ev(2)])
+        self.assertIsNotNone(out)
+        self.assertEqual(self.stats["n_eval_rejected"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

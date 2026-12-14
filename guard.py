@@ -102,6 +102,16 @@ def verify_reply(c: RecordDict, rnd: int, vd_keys: dict, run: int = 0) -> bool:
     return bool(tag) and key is not None and verify_update(key, arrays, rnd, pid, tag, _meta(c), run)
 
 
+def _majority_keyset(msgs: list[Message]) -> list[Message]:
+    """Flower 的 FedAvg 要求所有回覆的指標鍵完全相同，否則拋例外讓整次訓練中止：合法簽章多／少一個欄位就能做到。
+    只留多數回覆的鍵集合（假設誠實 VD 佔多數，和穩健聚合的前提一樣）。"""
+    sets = [frozenset(m.content["metrics"].keys()) for m in msgs]
+    if not sets:
+        return msgs
+    top = max(set(sets), key=sets.count)
+    return [m for m, k in zip(msgs, sets) if k == top]
+
+
 _COUNT_METRICS = {"round": 2**31, "diverged": 1, "ft-diverged": 1, "dp-steps": 2**53, "num-test": 2**31,
                   "num-jam": 2**31}
 
@@ -600,6 +610,9 @@ class GuardedStrategy(Strategy):
                     stats["n_clipped"] += 1
             stats["clipped"] = ";".join(sorted(str(int(m.content["metrics"]["partition-id"]))
                                                for m in kept if norms[id(m)] > limit))
+        same_keys = _majority_keyset(kept)
+        stats["n_rejected"] += len(kept) - len(same_keys)
+        kept = same_keys
         if self.secure_agg_clients:
             ok = [m for m in kept if _secagg_metrics_ok(m.content)]
             stats["n_rejected"] += len(kept) - len(ok)  # 和 HMAC 不符一樣算被拒絕（復原規則會依此決定能不能交出種子）
@@ -834,6 +847,7 @@ class GuardedStrategy(Strategy):
                     seen.add(node)
                     good.append(m)
             ok = good
+        ok = _majority_keyset(ok)
         if self.on_round:
             self.on_round(server_round, {"n_eval_rejected": len(replies) - len(ok)})
         return self.inner.aggregate_evaluate(server_round, ok)
