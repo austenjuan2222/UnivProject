@@ -2,7 +2,8 @@
 # 煙霧測試：不需網路。用「合成」VD 資料跑完整流程（前處理 → DP 與無 DP 各 2 輪 → 畫圖），
 # 並檢查輸出。用來確認環境與程式能端到端運作；結果數字沒有意義。
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Git Bash：pwd -W 給 C:/... 讓 Windows 的 Python 讀得到（/c/... 會被當成 C:\\c\\...）；其他系統退回 pwd
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && (pwd -W 2>/dev/null || pwd))"
 PY="${PYTHON:-$(command -v python3 || command -v python)}"
 TMP="$ROOT/.smoke"
 rm -rf "$TMP"

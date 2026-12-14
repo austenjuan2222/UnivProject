@@ -17,9 +17,9 @@
 #   EXTRA       其他要覆寫的 run config，例如 "learning-rate=0.02 batch-size=128"
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && (pwd -W 2>/dev/null || pwd))"  # Git Bash 要給 Windows Python C:/... 路徑
 PY="${PYTHON:-$(command -v python3 || command -v python)}"
-DATA_DIR="$(cd "${DATA_DIR:-$ROOT/data/processed}" && pwd)"
+DATA_DIR="$(cd "${DATA_DIR:-$ROOT/data/processed}" && (pwd -W 2>/dev/null || pwd))"
 RESULTS_DIR="${RESULTS_DIR:-$ROOT/results}"
 ROUNDS="${ROUNDS:-20}"
 SIGMAS="${SIGMAS:-1.1}"

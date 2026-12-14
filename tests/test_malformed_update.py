@@ -217,11 +217,11 @@ class MetricKeysetTest(unittest.TestCase):
         self.g = GuardedStrategy(Inner(), None, dict(self.keys), on_round=lambda r, s: self.stats.update(s))
         self.g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
 
-    def reply(self, pid, extra=None, drop=()):
-        m = {"partition-id": pid, "num-examples": 10, "train-loss": 1.0, **(extra or {})}
+    def reply(self, pid, extra=None, drop=(), dtype=np.float32):
+        m = {"partition-id": pid, "num-examples": 10, "train-loss": 1.0, "round": 1, **(extra or {})}
         for k in drop:
             m.pop(k)
-        c = RecordDict({"arrays": ArrayRecord({"s": Array(np.ones(2, np.float32))}), "metrics": MetricRecord(m)})
+        c = RecordDict({"arrays": ArrayRecord({"s": Array(np.ones(2, dtype))}), "metrics": MetricRecord(m)})
         attach_update_tag(c, self.keys[pid], 1, pid)
         return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
 
@@ -230,6 +230,23 @@ class MetricKeysetTest(unittest.TestCase):
             arrays, _ = self.g.aggregate_train(1, [self.reply(0), bad, self.reply(2)])
             self.assertIsNotNone(arrays)
             self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_float64_update_does_not_turn_global_model_float64(self):
+        # FedAvg 用第一份更新的型別當累加器：float64 排第一，全域模型就變 float64，所有 VD 拒收（client_app 只收 float32）
+        for order in ((1, 0, 2), (0, 2, 1)):
+            rs = {0: self.reply(0), 1: self.reply(1, dtype=np.float64), 2: self.reply(2)}
+            arrays, _ = self.g.aggregate_train(1, [rs[p] for p in order])
+            self.assertEqual(arrays["s"].numpy().dtype, np.float32, order)
+            self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_metric_round_must_match_server_round(self):
+        # 合法簽章（簽的是伺服器的第 1 輪）但指標自報 round=0：紀錄會以第一份回覆的輪次寫進錯的那一輪
+        for pos in (0, 2):
+            rs = [self.reply(0), self.reply(1)]
+            rs.insert(pos, self.reply(2, extra={"round": 0}))
+            arrays, metrics = self.g.aggregate_train(1, rs)
+            self.assertIsNotNone(arrays)
+            self.assertEqual(self.stats["n_rejected"], 1, pos)
 
     def test_extra_eval_metric_key_is_dropped(self):
         def ev(pid, **extra):

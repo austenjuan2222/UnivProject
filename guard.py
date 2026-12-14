@@ -102,6 +102,11 @@ def verify_reply(c: RecordDict, rnd: int, vd_keys: dict, run: int = 0) -> bool:
     return bool(tag) and key is not None and verify_update(key, arrays, rnd, pid, tag, _meta(c), run)
 
 
+def _this_round(msgs: list[Message], rnd: int) -> list[Message]:
+    """指標自報的輪次要等於伺服器的輪次：簽章綁的是伺服器輪次，自報 round 錯了紀錄會寫進別輪（之前已檢查是有限整數）。"""
+    return [m for m in msgs if m.content["metrics"].get("round", rnd) == rnd]
+
+
 def _majority_keyset(msgs: list[Message]) -> list[Message]:
     """Flower 的 FedAvg 要求所有回覆的指標鍵完全相同，否則拋例外讓整次訓練中止：合法簽章多／少一個欄位就能做到。
     只留多數回覆的鍵集合（假設誠實 VD 佔多數，和穩健聚合的前提一樣）。"""
@@ -206,6 +211,10 @@ def screen_replies(contents: list[RecordDict], rnd: int, vd_keys: dict, verify: 
 def update_delta(local: dict, global_: dict) -> np.ndarray | None:
     """VD 上傳減全域模型，攤平成一條向量；參數名稱、形狀不符或含 NaN／inf 時回傳 None。"""
     if local.keys() != global_.keys() or any(local[k].shape != global_[k].shape for k in local):
+        return None
+    # 型別也要一樣：FedAvg 用第一份更新的型別當累加器，float64 排第一會讓全域模型變 float64、所有 VD 拒收
+    # 安全聚合的遮罩更新是 uint32（kind 'u'），不在此限
+    if any(local[k].dtype.kind == "f" and local[k].dtype != global_[k].dtype for k in local):
         return None
     d = np.concatenate([np.ravel(local[k] - global_[k]) for k in global_])
     # 先轉成聚合用的 float32 再看：float64 的 1e300 本身有限，轉過去就變 inf
@@ -610,7 +619,7 @@ class GuardedStrategy(Strategy):
                     stats["n_clipped"] += 1
             stats["clipped"] = ";".join(sorted(str(int(m.content["metrics"]["partition-id"]))
                                                for m in kept if norms[id(m)] > limit))
-        same_keys = _majority_keyset(kept)
+        same_keys = _majority_keyset(_this_round(kept, server_round))
         stats["n_rejected"] += len(kept) - len(same_keys)
         kept = same_keys
         if self.secure_agg_clients:
@@ -847,7 +856,7 @@ class GuardedStrategy(Strategy):
                     seen.add(node)
                     good.append(m)
             ok = good
-        ok = _majority_keyset(ok)
+        ok = _majority_keyset(_this_round(ok, server_round))
         if self.on_round:
             self.on_round(server_round, {"n_eval_rejected": len(replies) - len(ok)})
         return self.inner.aggregate_evaluate(server_round, ok)
