@@ -183,6 +183,25 @@ class MalformedUpdateTest(unittest.TestCase):
         self.g.aggregate_evaluate(1, [ev(0, **{"mae-kmh": [1.0]}), ev(1, **{"mse-kmh": [1.0, 2.0]}), ev(2)])
         self.assertEqual(got, [1])
 
+    def test_signed_nan_or_inf_count_metrics_are_rejected(self):
+        # 損失可以是 NaN，但之後要 int() 的計數欄位不行：diverged=NaN、dp-steps=inf 會讓紀錄當掉
+        for bad in ({"diverged": float("nan")}, {"dp-steps": float("inf")}, {"diverged": 2},
+                    {"dp-steps": 1.5}, {"num-test": -1}, {"round": float("nan")}):
+            self.g.aggregate_train(1, [self.reply(0, [1, 1]), self.reply(1, [1, 1], extra=bad), self.reply(2, [1, 1])])
+            self.assertEqual(self.seen[-1], [0, 2], bad)
+
+    def test_signed_nan_ft_diverged_eval_is_dropped(self):
+        got = []
+        self.g.inner.aggregate_evaluate = lambda rnd, replies: got.append(len(replies))
+        def ev(pid, **bad):
+            m = {"partition-id": pid, "num-examples": 10, "eval-loss": 1.0, "ft-diverged": 0, **bad}
+            c = RecordDict({"metrics": MetricRecord(m)})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        self.g.aggregate_evaluate(1, [ev(0, **{"ft-diverged": float("nan")}), ev(1, **{"num-jam": float("inf")}), ev(2)])
+        self.assertEqual(got, [1])
+
 
 if __name__ == "__main__":
     unittest.main()

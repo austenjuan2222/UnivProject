@@ -131,7 +131,9 @@ class RunLogger:
         def ok(r):
             need = keys + (("jam-mae-kmh", "jam-bias-kmh") if "num-jam" in r else ())
             num = all(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for k in need)
-            return num and not float(r.get("mse-kmh", 0)) < 0
+            ints = all(k not in r or (isinstance(r[k], (int, float)) and math.isfinite(r[k]))
+                       for k in ("round", "diverged", "ft-diverged", "dp-steps"))  # 之後要 int()
+            return num and ints and not float(r.get("mse-kmh", 0)) < 0
         good = [r for r in replies if ok(r)]
         if len(good) < len(replies):
             warnings.warn(f"{phase}：{len(replies) - len(good)} 份回覆欄位不完整，沒有記錄")

@@ -93,6 +93,8 @@ class RunLoggerTest(unittest.TestCase):
             self.assertEqual(agg["train_loss"], 1.0)
             ev = {"round": 1, "partition-id": 0, "num-examples": 5, "eval-loss": 0.2, "mae-kmh": 3.0, "mse-kmh": 9.0}
             log.on_eval([ev, {**ev, "partition-id": 1, "mae-kmh": [3.0]}, {**ev, "partition-id": 2, "num-examples": "5"}])
+            log.on_train([{**good, "round": 2, "diverged": float("nan")}, {**good, "round": 2, "dp-steps": float("inf")}])
+            log.on_eval([{**ev, "round": 2, "ft-diverged": float("nan")}])
 
     def test_incomplete_replies_are_skipped_not_crash(self):
         # 可用性：VD 少送欄位或送負的 MSE，不能讓紀錄程式（進而整個伺服器）當掉

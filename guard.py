@@ -102,6 +102,10 @@ def verify_reply(c: RecordDict, rnd: int, vd_keys: dict, run: int = 0) -> bool:
     return bool(tag) and key is not None and verify_update(key, arrays, rnd, pid, tag, _meta(c), run)
 
 
+_COUNT_METRICS = {"round": 2**31, "diverged": 1, "ft-diverged": 1, "dp-steps": 2**53, "num-test": 2**31,
+                  "num-jam": 2**31}
+
+
 def _well_formed_metrics(c: RecordDict) -> bool:
     """編號與 num-examples（FedAvg 的加權）都要是正整數。"""
     try:
@@ -114,6 +118,10 @@ def _well_formed_metrics(c: RecordDict) -> bool:
         return False
     # MetricRecord 收列表：合法簽章的 train-loss=[0.5] 會在紀錄的 float() 讓整輪當掉。NaN 照收（發散要照實記錄）
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
+        return False
+    # 之後會被 int() 或當加權的計數欄位：NaN／inf／小數會讓紀錄當掉或把平均變 NaN
+    if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= hi)
+               for k, hi in _COUNT_METRICS.items()):
         return False
     pid, n = float(raw[0]), float(raw[1])
     # 絕對上限：只有兩三份更新時沒有中位數可比，自報天文數字的筆數也不能蓋過別人或讓加權總和溢位
