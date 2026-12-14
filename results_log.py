@@ -130,7 +130,8 @@ class RunLogger:
         """可用性：少欄位或 MSE 為負的回覆不記錄（不然紀錄程式會讓整個伺服器當掉），並發出警告。"""
         def ok(r):
             need = keys + (("jam-mae-kmh", "jam-bias-kmh") if "num-jam" in r else ())
-            return all(k in r for k in need) and not float(r.get("mse-kmh", 0)) < 0
+            num = all(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for k in need)
+            return num and not float(r.get("mse-kmh", 0)) < 0
         good = [r for r in replies if ok(r)]
         if len(good) < len(replies):
             warnings.warn(f"{phase}：{len(replies) - len(good)} 份回覆欄位不完整，沒有記錄")

@@ -64,10 +64,10 @@ class MalformedUpdateTest(unittest.TestCase):
         self.g = GuardedStrategy(Inner(), None, dict(self.keys), on_round=lambda r, s: self.stats.update(s))
         self.g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
 
-    def reply(self, pid, value, n=10, dtype=np.float32, after_tag=None):
+    def reply(self, pid, value, n=10, dtype=np.float32, after_tag=None, extra=None):
         sent = Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train")
         c = RecordDict({"arrays": ArrayRecord({"s": Array(np.asarray(value, dtype))}),
-                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n})})
+                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n, **(extra or {})})})
         attach_update_tag(c, self.keys[pid], 1, pid)
         if after_tag:
             after_tag(c)
@@ -162,6 +162,26 @@ class MalformedUpdateTest(unittest.TestCase):
             return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100, message_type="evaluate"))
         self.g.aggregate_evaluate(1, [ev(10), ev(float("nan")), ev(0)])
         self.assertEqual(got, [1])  # 誤差是 NaN 的照樣留（模型發散要記錄），只擋加權壞掉的
+
+    def test_signed_list_train_loss_is_rejected_without_aborting_round(self):
+        # HMAC 只證明來源：合法金鑰簽的 train-loss=[0.5] 之後在紀錄的 float() 會讓整輪當掉
+        self.g.aggregate_train(1, [self.reply(0, [1, 1], extra={"train-loss": 0.5}),
+                                   self.reply(1, [1, 1], extra={"train-loss": [0.5]}),
+                                   self.reply(2, [1, 1], extra={"train-loss": float("nan")})])
+        self.assertEqual(self.seen[-1], [0, 2])  # NaN 損失照留（發散要照實記錄）
+        self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_signed_list_eval_metric_is_rejected_without_aborting_round(self):
+        got = []
+        self.g.inner.aggregate_evaluate = lambda rnd, replies: got.append(len(replies))
+        def ev(pid, **bad):  # 每台 VD 各自的節點：同一節點只算第一份，會讓測試失去意義
+            m = {"partition-id": pid, "num-examples": 10, "eval-loss": 1.0, "mae-kmh": 1.0, "mse-kmh": 1.0, **bad}
+            c = RecordDict({"metrics": MetricRecord(m)})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        self.g.aggregate_evaluate(1, [ev(0, **{"mae-kmh": [1.0]}), ev(1, **{"mse-kmh": [1.0, 2.0]}), ev(2)])
+        self.assertEqual(got, [1])
 
 
 if __name__ == "__main__":
