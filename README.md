@@ -181,6 +181,7 @@ q 取自 Opacus `DPDataLoader.sample_rate`（Poisson 取樣的真實機率 = 1/�
 - 兩層聚合（VD → MEC → 雲端，`mec.py`）：沒有攻擊時 2.183，和單層 FedAvg 2.185 一樣；回程流量少 94%（2 台 MEC）。
   MEC 層做 Multi-Krum、MEC → 雲端做安全聚合，兩者可以同時用。
 - 6 台入侵分散在兩台 MEC：單層 Multi-Krum（f=3）壞掉，兩層 2.172；被入侵的 VD 若集中在同一個轄區超過上限就擋不住。
+- 10 台串通小幅偏移、分散在兩台 MEC：單層 Multi-Krum 2.203，兩層 2.185，3 個 seed 配對差都大於 seed 間差距（顯著，桌機重跑新增）。
 - 5G eMBB 每輪通訊約 25 ms；LoRa SF7 約 73 分鐘、SF12 約 40 小時（`scripts/fiveg_budget.py`）。
 - 基地台斷線時沿用舊模型：斷 10 輪只多 0.014，退回 naive 多 0.244（`scripts/noniid_divergence.py`）。
 
