@@ -1,0 +1,4 @@
+mae_kmh,naive_mae_kmh,config,seed,rejected_attackers,rejected_honest,secagg_clipped,f_used,skipped_rounds,cloud_uploads_per_round,seconds
+2.2481393305783346,2.5479153739619376,flat-multikrum,1,0,60,0,3,0,64,46.7
+2.2467953456839935,2.5479153739619376,flat-multikrum,2,0,60,0,3,0,64,43.5
+2.2524046655838865,2.5479153739619376,flat-multikrum,3,0,60,0,3,0,64,43.7

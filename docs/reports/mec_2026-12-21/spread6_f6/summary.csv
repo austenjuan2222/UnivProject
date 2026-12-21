@@ -1,0 +1,7 @@
+mae_kmh,naive_mae_kmh,config,seed,rejected_attackers,rejected_honest,secagg_clipped,f_used,skipped_rounds,cloud_uploads_per_round,seconds
+2.1635801344353536,2.4292450725729697,flat-multikrum,1,120,0,0,6,0,32,23.0
+2.1838847562141224,2.4292450725729697,flat-multikrum,2,120,0,0,6,0,32,26.6
+2.1688557155241215,2.4292450725729697,flat-multikrum,3,120,0,0,6,0,32,24.6
+2.164221933045363,2.4292450725729697,mec:size:16-multikrum-secagg,1,120,120,0,6/6,0,2,23.6
+2.174352038330233,2.4292450725729697,mec:size:16-multikrum-secagg,2,120,120,0,6/6,0,2,23.3
+2.1631869301578117,2.4292450725729697,mec:size:16-multikrum-secagg,3,120,120,0,6/6,0,2,24.6
