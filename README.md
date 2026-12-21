@@ -1978,6 +1978,28 @@ Lecture 7 的安全觀念對照本專案：
 和課程的合成資料（Non-IID 分歧約 IID 的 32 倍）不同，真實路段的偏斜較溫和（1.7 倍），而且開 DP 後分歧幾乎全是 DP 雜訊，
 這個指標就看不出 Non-IID；Non-IID 讓全域模型多約 0.02，和本專題用本地微調補個人化的做法一致（聯邦式＋微調 2.118，見上）。
 
+### 依 Lecture 3/4/6 補強安全（2026-12-21，分支 `claude/security-lecture-gaps`，尚未合併）
+
+以下程式在該分支，本分支還沒有：
+
+- **上傳加密**（Lecture 4 記錄協定）：`secure_record.py` 用 HKDF 從 VD 金鑰和雙方亂數導出兩個方向各一把金鑰，依鏈路大小切段，
+  用 ChaCha20-Poly1305 加密，每段帶序號擋重送。LoRa SF7 多 10～13% 空中時間、SF12 多 96%，5G 只多 25 bytes。
+- **三次失敗鎖定**（Lecture 3 ATM、Lecture 6 休眠／喚醒）：同一節點連續 3 次認證失敗就鎖定幾輪，一再被鎖則建議撤銷。
+- **異常流量偵測**：同一輪送太多份、大小異常、沒註冊的節點都會留下事件。
+- **資安事件紀錄 Demo**：`python scripts/security_demo.py` 輸出正常與攻擊兩個情境的事件對照表（不需 Flower）。
+  完整對照見該分支的 `docs/security_lecture_gaps.md`。
+
+### 雲端預測網頁（`web-vercel/`，PR #7 草稿，尚未部署）
+
+以下改動在 PR #7（分支 `claude/predict-web-polish`），尚未合併、尚未上線：
+
+- 右上角切換「即時／歷史回放」。即時模式優先轉抓桌機的 `forecast_web.py`，桌機沒開時改用雲端 TDX 收集（需 Redis）；
+  兩者都沒有時自動顯示歷史回放。
+- 歷史回放：2024-03-28（四）、03-31（日）測試段的真實車速，用線上同一個模型算 +5／+10／+15 分鐘預測並附實際值；
+  當天 +5 分鐘 MAE 2.07／3.32（維持現狀 2.22／3.37）。
+- 重新產生回放資料：`python web-vercel/tools/make_replay.py --data-dir data/processed_28d_32`
+- 展示用網址參數：`?mode=replay&day=1&t=17:00`
+
 ## 5. 測試
 
 ```bash
