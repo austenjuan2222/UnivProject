@@ -1900,7 +1900,7 @@ python scripts/mec_sim.py --data-dir data/processed_28d_32 --vd-loss 0.1 --cell-
 輸出 `summary.csv`（每個設定、每個 seed 一列）與 `summary.md`（配對差值、是否顯著、回程流量）。
 
 **真實資料結果**（`processed_28d_32`，取自 `data/vd-28d` 分支；32 台北向、28 天、DP σ=1.1、20 輪、seed 1～3；VD 端用 numpy DP-SGD，
-單層 FedAvg 2.177／2.198／2.180，和 Flower 主表的 2.183 一致。雲端環境實測，結果在 `results/mec/`，不進 git）：
+單層 FedAvg 2.177／2.198／2.180，和 Flower 主表的 2.183 一致。雲端環境實測，summary 另存在專案資料夾「MEC實驗結果_2026-12-21」，不進 git）：
 
 | 情境 | 單層 Multi-Krum | 兩層（每 16 台一台 MEC，Multi-Krum＋安全聚合） | 判讀 |
 |---|---|---|---|
