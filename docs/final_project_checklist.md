@@ -39,5 +39,5 @@
 3. 錄 ≥10 分鐘講解影片（含 Demo）。
 4. 把 5.3 節補充草稿、參考文獻貼進 Word，核對每條文獻。
 5. 決定要不要合併 PR #7（預測網頁歷史回放，對錄影斷網時有用）和 `claude/nationwide-eval`；合併前依 AGENTS.md 要先同意。
-6. README 標記「尚未重跑」的舊數字：桌機跑 `scripts/rerun_stale_r15.ps1`（若報告有引用那些數字）。
+6. EXPERIMENTS.md 提到的舊數字：桌機跑 `scripts/rerun_stale_r15.ps1`（若報告有引用那些數字）。
 7. 上傳 TronClass（三個檔案），12/31 23:59 前。
