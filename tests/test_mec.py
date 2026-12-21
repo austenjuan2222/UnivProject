@@ -198,3 +198,25 @@ def test_multikrum_group_with_too_few_vds_falls_back_to_average():
     out, info = hierarchical_round(U, np.ones(5), [[0, 1], [2, 3, 4]], "multikrum", f=1)
     assert info["fallback_groups"] == 1
     np.testing.assert_allclose(out, [0.8, 0.8])
+
+
+def test_noniid_script_runs_and_iid_partition_keeps_sizes(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).parents[1] / "scripts"
+    import sys
+    sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("noniid_divergence", root / "noniid_divergence.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    (tmp_path / "d").mkdir()
+    data = _toy_data(tmp_path / "d")
+    from data import load_client_arrays
+    real = [load_client_arrays(str(data.resolve()), i, 6, 12, 0.8, 1, "tod") for i in range(6)]
+    iid = mod.iid_partition(real, np.random.default_rng(0))
+    assert [len(d["y_train"]) for d in iid] == [len(d["y_train"]) for d in real]
+    assert all(np.array_equal(a["y_test"], b["y_test"]) for a, b in zip(iid, real))
+    mod.main(["--data-dir", str(data), "--out", str(tmp_path / "o"), "--rounds", "3", "--seeds", "1",
+              "--snapshots", "1", "2"])
+    text = (tmp_path / "o" / "summary.md").read_text(encoding="utf-8")
+    assert "安全降級" in text and "divergence" in text
