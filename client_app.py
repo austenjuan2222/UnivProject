@@ -69,6 +69,7 @@ def _cfg(context: Context) -> dict:
         "attack_type": str(c.get("attack-type", "flip")),
         "attack_scale": float(c.get("attack-scale", 10.0)),
         "attack_shift_kmh": float(c.get("attack-shift-kmh", 30.0)),
+        "attack_free_shift_kmh": float(c.get("attack-free-shift-kmh", 0.0)),
         "attack_adaptive_tol": float(c.get("attack-adaptive-tol", 0.0)),
         "dropout_rate": float(c.get("dropout-rate", 0.0)),
         "secure_agg": bool(c.get("secure-agg", False)),
@@ -194,11 +195,13 @@ def train_fn(msg: Message, context: Context) -> Message:
     y_train = d["y_train"]
     if cfg["attack_type"] == "hidejam" and is_attacker(pid, int(context.node_config["num-partitions"]),
                                                        cfg["attack_clients"], cfg["attack_ids"]):
-        y_train = hide_congestion(y_train, d["mean"], d["std"], shift_kmh=cfg["attack_shift_kmh"])  # 針對性攻擊：用竄改過的標籤訓練
+        y_train = hide_congestion(y_train, d["mean"], d["std"], shift_kmh=cfg["attack_shift_kmh"],
+                                  free_shift_kmh=cfg["attack_free_shift_kmh"])  # 針對性攻擊：用竄改過的標籤訓練
     loader = make_loader(d["X_train"], y_train, cfg["batch_size"], shuffle=True,
                          seed=cfg["seed"] + 1000 * pid + rnd)
     # 每個 client 都要有同一組 metric 鍵，Flower 才能彙整（diverged 只在發散時設成 1）
-    metrics = {"num-examples": len(d["y_train"]), "round": rnd, "partition-id": pid, "diverged": 0}
+    # unit-weight：開 client-level DP 時伺服器改用等權平均（敏感度分析假設每台權重相同）
+    metrics = {"num-examples": len(d["y_train"]), "unit-weight": 1, "round": rnd, "partition-id": pid, "diverged": 0}
     if cfg["attack_adaptive_tol"] > 0:
         metrics["attack-alpha"] = -1.0  # Flower 要求每個回覆的指標鍵相同；-1 表示不是攻擊者
 
@@ -520,6 +523,7 @@ def evaluate_fn(msg: Message, context: Context) -> Message:
     r = evaluate(model, d["X_test"], d["y_test"], d["mean"], d["std"])
     metrics = {
         "num-examples": len(d["y_test"]),
+        "unit-weight": 1,
         "round": rnd,
         "partition-id": pid,
         "eval-loss": r["loss"],

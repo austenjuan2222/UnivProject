@@ -50,6 +50,52 @@ class ValidationFilterTest(unittest.TestCase):
         self.assertEqual(f.last_scores[9], 5.1)
 
 
+    def test_contrast_tells_jam_only_worse_apart_from_worse_everywhere(self):
+        # 分數 = (塞車時段誤差, 順暢時段誤差)。8 號兩邊都差（沒塞車經驗的誠實 VD 的樣子），
+        # 9 號塞車時段差、順暢時段反而好（把塞車標籤改高的攻擊者的樣子），兩者塞車誤差一樣
+        jam = {p: 5.0 + 0.01 * p for p in range(8)} | {8: 5.18, 9: 5.18}
+        free = {p: 2.0 + 0.01 * p for p in range(8)} | {8: 2.2, 9: 1.8}
+        ups = {p: {"s": np.array([jam[p], free[p]])} for p in jam}
+        pair = lambda a: (float(a["s"][0]), float(a["s"][1]))
+        self.assertEqual(ValidationFilter(lambda a: float(a["s"][0]), z=4.0).screen(ups), set())
+        f = ValidationFilter(pair, z=4.0, contrast=1.0)
+        self.assertEqual(f.screen(ups), {9})
+        self.assertEqual(f.last_scores[9], 5.18)  # 存下來的仍是塞車誤差
+
+    def test_contrast_forgiveness_is_capped(self):
+        # 順暢時段也故意弄很差，不能換到更多寬容：塞車時段差很多的照樣擋
+        jam = {p: 5.0 + 0.01 * p for p in range(8)} | {8: 9.0}
+        free = {p: 2.0 + 0.01 * p for p in range(8)} | {8: 50.0}
+        ups = {p: {"s": np.array([jam[p], free[p]])} for p in jam}
+        f = ValidationFilter(lambda a: (float(a["s"][0]), float(a["s"][1])), z=4.0, contrast=1.0)
+        self.assertEqual(f.screen(ups), {8})
+
+    def test_contrast_does_not_reject_typical_jam_error_with_better_free_flow(self):
+        # 塞車誤差和大家差不多、只是順暢時段特別好：沒有隱藏塞車的跡象，不擋
+        jam = {p: 5.0 + 0.01 * p for p in range(8)} | {8: 5.06}
+        free = {p: 2.0 + 0.01 * p for p in range(8)} | {8: 1.0}
+        ups = {p: {"s": np.array([jam[p], free[p]])} for p in jam}
+        f = ValidationFilter(lambda a: (float(a["s"][0]), float(a["s"][1])), z=4.0, contrast=1.0)
+        self.assertEqual(f.screen(ups), set())
+
+    def test_contrast_rejects_non_finite_free_flow_score(self):
+        ups = {p: {"s": np.array([5.0 + 0.01 * p, 2.0 + 0.01 * p])} for p in range(8)} | {8: {"s": np.array([5.0, np.nan])}}
+        f = ValidationFilter(lambda a: (float(a["s"][0]), float(a["s"][1])), z=4.0, contrast=1.0)
+        self.assertEqual(f.screen(ups), {8})
+
+    def test_contrast_ignores_tiny_free_flow_differences_when_all_alike(self):
+        # 順暢誤差幾乎完全一樣時 MAD≈0，只好一點點也不能被放大成「順暢時段好很多」
+        jam = {p: 5.0 + 0.01 * p for p in range(8)} | {8: 5.13}
+        free = {p: 2.0 for p in range(8)} | {8: 1.9999}
+        ups = {p: {"s": np.array([jam[p], free[p]])} for p in jam}
+        f = ValidationFilter(lambda a: (float(a["s"][0]), float(a["s"][1])), z=4.0, contrast=1.0)
+        self.assertEqual(f.screen(ups), set())
+
+    def test_contrast_needs_individual_updates(self):
+        with self.assertRaises(ValueError):
+            ValidationFilter(lambda a: (0.0, 0.0), contrast=1.0, group=2)
+
+
     def test_group_mode_scores_only_group_averages_and_rejects_whole_group(self):
         seen = []
 
@@ -99,9 +145,150 @@ class ValidationFilterTest(unittest.TestCase):
         ups = {p: {"s": np.array([5.0 + 0.01 * p])} for p in range(10)}
         self.assertEqual(f.screen(ups, {p: (3 if p == 7 else p) for p in range(10)}), {3, 7})
 
-    def test_memory_and_group_cannot_be_combined(self):
+    def test_group_memory_singles_out_the_vd_whose_groups_keep_failing(self):
+        # 只看 4 台一組的平均（模擬組內安全聚合）。每輪隨機重新分組，19 號那組每輪都壞；
+        # 和它同組的誠實 VD 每輪不同，只有 19 號每輪都在壞組裡，累積幾輪後單獨把它排除，之後它的組就不再連坐誠實 VD
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([30.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        rounds = [f.screen(ups, ids) for _ in range(10)]
+        self.assertTrue(all(19 in r for r in rounds))
+        self.assertTrue(all(len(r) >= 4 for r in rounds[:8]))  # 前 8 輪還不下判斷：整組一起擋
+        self.assertEqual(rounds[-1], {19})  # 之後單獨排除，同組的誠實 VD 不再被連帶擋掉
+
+    def test_group_memory_needs_ids(self):
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=2, memory=1.0)
         with self.assertRaises(ValueError):
-            ValidationFilter(lambda a: 0.0, memory=1.0, group=2)
+            f.screen({p: {"s": np.array([5.0])} for p in range(6)})
+
+    def test_group_memory_colluders_cannot_frame_honest_vds(self):
+        # 8 台串通的 VD 每輪都交很差的更新：誠實 VD 大半輪次會和其中一台同組，組分數平均也偏高。
+        # 只看「平均超過 memory」會把大批誠實 VD 永久排除；要和所有 VD 的平均相比也明顯突出才排除
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(24)} | {p: {"s": np.array([30.0])} for p in range(24, 32)}
+        ids = {p: f"vd{p}" for p in ups}
+        rounds = [f.screen(ups, ids) for _ in range(14)]
+        always = set(range(24)).intersection(*rounds[-4:])
+        self.assertLessEqual(len(always), 2, always)
+
+    def test_group_memory_rejects_every_copy_of_a_duplicated_vd(self):
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.01 * p])} for p in range(17)}
+        ids = {p: f"vd{p}" for p in range(16)} | {16: "vd3"}
+        out = f.screen(ups, ids)
+        self.assertTrue({3, 16} <= out)
+        self.assertEqual(len(f.history["vd3"]), 1)  # 同一台同一輪只記一筆
+
+    def test_group_memory_keeps_an_excluded_vd_out_when_few_updates_arrive(self):
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([30.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        for _ in range(10):
+            f.screen(ups, ids)
+        few = {p: {"s": np.array([5.0 + 0.01 * p])} for p in range(5)} | {19: {"s": np.array([5.02])}}
+        self.assertIn(19, f.screen(few, ids))  # 只來 6 份、不夠分組時，已排除的 VD 也不能混回來
+
+    def test_group_memory_lets_an_excluded_vd_back_after_a_while(self):
+        # 排除不是永久的：一段時間後清掉紀錄重新觀察，誠實 VD 不會因為某幾輪運氣差就再也回不來
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([30.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        for _ in range(10):
+            f.screen(ups, ids)
+        ups[19] = {"s": np.array([5.0])}
+        later = [f.screen(ups, ids) for _ in range(22)]
+        self.assertFalse(all(19 in r for r in later[-4:]))
+
+    def test_group_memory_catches_a_returning_attacker_quickly(self):
+        # 放回來後還是交壞更新：不用再等 8 輪，3 輪就再排除，而且這次排除更久
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([30.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        for _ in range(8):
+            f.screen(ups, ids)
+        f.screen(ups, ids)
+        until = f.banned["vd19"]
+        for _ in range(until - f._round + 3):
+            f.screen(ups, ids)
+        self.assertGreater(f.banned.get("vd19", 0), until + 16)
+
+    def test_group_with_mismatched_update_rejects_only_that_vd(self):
+        # 參數名稱或形狀是公開資訊，分組前就能個別擋掉；不能讓一份格式不對的更新拖垮整組誠實 VD
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0])} for p in range(15)} | {15: {"x": np.array([5.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        self.assertEqual([f.screen(ups, ids) for _ in range(3)], [{15}] * 3)
+
+    def test_group_memory_bans_the_vd_whose_groups_keep_breaking(self):
+        # 格式正確但讓模型輸出變 nan 的更新：組分數算不出來，同組每個人都記一筆最可疑，攻擊者每輪都在，終究被單獨排除
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([np.nan])}}
+        ids = {p: f"vd{p}" for p in ups}
+        rounds = [f.screen(ups, ids) for _ in range(10)]
+        self.assertEqual(rounds[-1], {19})
+
+    def test_group_memory_forgets_strikes_after_a_clean_stretch(self):
+        f = ValidationFilter(lambda a: float(a["s"][0]), z=3.0, group=4, memory=1.5, seed=0)
+        ups = {p: {"s": np.array([5.0 + 0.2 * (p % 5)])} for p in range(19)} | {19: {"s": np.array([30.0])}}
+        ids = {p: f"vd{p}" for p in ups}
+        for _ in range(9):
+            f.screen(ups, ids)
+        ups[19] = {"s": np.array([5.0])}
+        for _ in range(40):
+            f.screen(ups, ids)
+        self.assertNotIn("vd19", f._strikes)
+        self.assertLessEqual(max(len(h) for h in f.history.values()), 32)  # 歷史只留最近幾輪，不會無限長
+
+    def test_secret_grouping_cannot_be_predicted_from_the_config_seed(self):
+        # 分組亂數若由設定檔的 seed 決定，攻擊者能算出自己和誰同組；secret=True 改用作業系統的亂數
+        ups = {p: {"s": np.array([5.0 + 0.01 * p])} for p in range(16)}
+        ids = {p: p for p in ups}
+
+        def groups(f):
+            f.screen(ups, ids)
+            return tuple(sorted(f.last_scores.items()))
+        same = [groups(ValidationFilter(lambda a: float(a["s"][0]), group=4, memory=1.5, seed=7)) for _ in range(2)]
+        self.assertEqual(same[0], same[1])
+        diff = {groups(ValidationFilter(lambda a: float(a["s"][0]), group=4, memory=1.5, seed=7, secret=True)) for _ in range(5)}
+        self.assertGreater(len(diff), 1)
+
+    def test_secret_grouping_needs_groups(self):
+        # 不分組時沒有分組可以藏，開了 secret 只會讓人以為有保護
+        with self.assertRaises(ValueError):
+            ValidationFilter(lambda a: float(a["s"][0]), group=1, secret=True)
+
+    def test_small_pool_fallback_refreshes_scores(self):
+        # 份數不夠分組時退回個別檢查，last_scores 要換成這一輪的分數，不能留著上一輪的
+        f = ValidationFilter(lambda a: float(a["s"][0]), group=4, memory=1.5)
+        f.screen({p: {"s": np.array([5.0 + 0.01 * p])} for p in range(16)}, {p: p for p in range(16)})
+        small = {p: {"s": np.array([7.0 + p])} for p in range(5)}
+        f.screen(small, {p: p for p in small})
+        self.assertEqual(f.last_scores, {p: 7.0 + p for p in range(5)})
+
+    def test_secret_groups_not_logged_with_ids(self):
+        # 分組時每台 VD 記的是組分數，連同編號寫進紀錄檔就能還原誰和誰同組，secret 就白做了
+        from flwr.app import Array, ArrayRecord, Message, MetricRecord, RecordDict
+
+        from guard import GuardedStrategy
+
+        class Inner:
+            def aggregate_train(self, rnd, replies):
+                return None, None
+
+        def reply(pid, v):
+            sent = Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train")
+            c = RecordDict({"arrays": ArrayRecord({"s": Array(np.array([v], np.float32))}),
+                            "metrics": MetricRecord({"partition-id": pid, "num-examples": 10})})
+            return Message(content=c, reply_to=sent)
+
+        g = GuardedStrategy(Inner(), None, None, validation_filter=ValidationFilter(
+            lambda a: float(a["s"][0]), group=4, memory=1.5, secret=True))
+        stats = {}
+        g = GuardedStrategy(Inner(), None, None, on_round=lambda r, s: stats.update(s), validation_filter=ValidationFilter(
+            lambda a: float(a["s"][0]), group=4, memory=1.5, secret=True))
+        g.aggregate_train(1, [reply(p, 5.0 + 0.01 * p) for p in range(15)] + [reply(15, 50.0)])
+        self.assertEqual(g.validation_scores, [])
+        self.assertEqual(stats["val_rejected"], "#4")  # 整組被拒：只記台數，列出編號就是那一組的名單
 
     def test_strata_compare_each_vd_only_with_its_own_kind_of_road(self):
         # 0～3 號是幾乎不塞車的路段，參考資料的塞車時段本來就預測得比較差（約 6.0）；4～17 號常塞車（約 5.0）
@@ -215,6 +402,16 @@ class JamScorerTest(unittest.TestCase):
         hiding = score({"b": np.array(1.0, np.float32)})  # 全部預測快 20 km/h
         self.assertAlmostEqual(honest, 0.0, places=4)
         self.assertAlmostEqual(hiding, 20.0, places=3)
+        both = jam_scorer(refs, lambda: Shift(0.0), free=True)
+        self.assertEqual(len(both({"b": np.array(1.0, np.float32)})), 2)
+        j, f = both({"b": np.array(1.0, np.float32)})
+        self.assertAlmostEqual(j, 20.0, places=3)
+        self.assertAlmostEqual(f, 20.0, places=3)  # 100、90 km/h 這兩筆是順暢時段
+        # 參考資料完全沒有塞車樣本：塞車分數退回全部樣本，順暢分數就沒有意義，回傳 nan（不給寬容也不加懷疑）
+        flat = [{"X": X[2:], "y": y[2:], "mean": mean, "std": std}]
+        j, f = jam_scorer(flat, lambda: Shift(0.0), free=True)({"b": np.array(1.0, np.float32)})
+        self.assertAlmostEqual(j, 20.0, places=3)
+        self.assertTrue(np.isnan(f))
 
 
 if __name__ == "__main__":

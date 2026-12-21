@@ -14,6 +14,8 @@ import re
 import time
 from typing import Callable, Iterable
 
+from collections import Counter, deque
+import secrets
 import numpy as np
 from flwr.app import Array, ArrayRecord, ConfigRecord, Message, MetricRecord, RecordDict
 from flwr.common.differential_privacy import get_norm
@@ -51,7 +53,8 @@ def npy_header(data: bytes) -> tuple[tuple, np.dtype] | None:
     except ValueError:
         return None
     # 負的維度、int64 乘積溢位都會讓長度看似相符，接著 np.load 丟例外；用 Python 整數相乘不會溢位
-    if (fortran or dtype.hasobject or any(d < 0 for d in shape)
+    # 只收數值型別：字串、結構型別形狀對也轉不成 float，聚合或評分時丟例外讓整輪當掉
+    if (fortran or dtype.hasobject or dtype.kind not in "fiub" or any(d < 0 for d in shape)
             or len(data) != f.tell() + dtype.itemsize * math.prod(shape)):
         return None
     return tuple(shape), dtype
@@ -126,22 +129,50 @@ def _well_formed_metrics(c: RecordDict) -> bool:
     """編號與 num-examples（FedAvg 的加權）都要是正整數。"""
     try:
         m = c["metrics"]
-        raw = m["partition-id"], m["num-examples"]
-    except (KeyError, TypeError):
+        raw = m["partition-id"], m["num-examples"], m.get("unit-weight", 1)
+    except (KeyError, TypeError, AttributeError):
         return False
     # 要真的是 MetricRecord 裡的數字：ConfigRecord 的 "1.0" 字串 float() 過得了，之後 int() 卻會在驗簽前讓整輪當掉
     if not isinstance(m, MetricRecord) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw):
         return False
-    # MetricRecord 收列表：合法簽章的 train-loss=[0.5] 會在紀錄的 float() 讓整輪當掉。NaN 照收（發散要照實記錄）
+    # 其餘指標（train-loss、mae-kmh…）也要是純量：HMAC 簽得了列表，紀錄時 float([0.5]) 會讓整輪當掉；NaN 照留（模型發散要記錄）
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
         return False
-    # 之後會被 int() 或當加權的計數欄位：NaN／inf／小數會讓紀錄當掉或把平均變 NaN
+    # 之後會被 int() 或當加權的計數欄位：NaN／inf／小數會讓紀錄當掉或把平均變 NaN（各欄位自己的上限，例如 diverged 只能 0／1）
     if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= hi)
                for k, hi in _COUNT_METRICS.items()):
         return False
     pid, n = float(raw[0]), float(raw[1])
+    if raw[2] != 1:  # client-level DP 的等權平均：只能是 1
+        return False
+    # 紀錄程式會 int() 或拿來加權的欄位：NaN／inf 會讓 int() 丟例外、讓整輪當掉，非整數或負數也不合理
+    if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= 2**31)
+               for k in _INT_METRICS):
+        return False
     # 絕對上限：只有兩三份更新時沒有中位數可比，自報天文數字的筆數也不能蓋過別人或讓加權總和溢位
     return pid.is_integer() and pid >= 0 and n.is_integer() and 0 < n <= 2**31
+
+
+_INT_METRICS = ("round", "dp-steps", "diverged", "ft-diverged", "num-test", "num-jam")
+
+
+def _majority_metric_keys(msgs: list, last: frozenset | None = None) -> tuple[list, frozenset | None]:
+    """Flower 聚合指標時各回覆欄位不同就丟 InconsistentMessageReplies：合法金鑰多簽一個欄位就能讓整輪當掉。
+    只留欄位集合和多數相同的回覆。最多的集合同票時選上一輪過半的集合 last（只剩兩份、一份是攻擊者時不讓它拖垮整輪）；
+    同票的集合裡沒有 last（例如第一輪）才整輪不聚合，不讓先到或任一方決定。回傳 (留下的回覆, 採用的集合)。
+    shortcut: 用多數決＋上一輪而不是依伺服器設定列出預期欄位（欄位隨 DP、安全聚合、微調、攻擊模擬而變），
+    被入侵的 VD 過半時會由它們決定，但那時聚合本來就守不住。"""
+    if not msgs:
+        return msgs, last
+    sets = [frozenset(m.content["metrics"].keys()) for m in msgs]
+    counts = Counter(sets).most_common()
+    top = [k for k, c in counts if c == counts[0][1]]
+    pick = top[0] if len(top) == 1 else (last if last in top else None)
+    if pick is None:
+        return [], last
+    # 只有過半的集合才記成之後同票時參考的 last：攻擊者靠「最多但沒過半」不能改掉它
+    new_last = pick if 2 * dict(counts)[pick] > len(msgs) else last
+    return [m for m, s in zip(msgs, sets) if s == pick], new_last
 
 
 _SECAGG_INT_METRICS = ("secagg-clipped", "secagg-self-mask", "secagg-num-vd", "secagg-bits", "secagg-frac-bits",
@@ -257,6 +288,9 @@ class CollusionFilter:
         return {p for p, s in means.items() if s > med + self.z * mad}
 
 
+HISTORY = 32  # 跨輪記憶只看最近 32 輪：記憶體有上限，也不讓長期表現好的 VD 存下大量額度再連續作怪
+
+
 class ValidationFilter:
     """伺服器用自己的參考資料檢查每份更新（概念同 Zeno，Xie et al. 2019；FLTrust，Cao et al. 2021）：
     score(更新後的模型) 越大越差；比這一輪多數 VD 明顯差（中位數 + z × 1.4826 × MAD）的不聚合。
@@ -265,29 +299,90 @@ class ValidationFilter:
     group > 1：每輪把更新隨機分成每組 group 份，只看各組的平均（模擬「組內安全聚合、伺服器只看得到小組加總」），
     整組一起採用或拒絕；最後一組不足 group 份時併進前一組。
     memory > 0：記住每個 VD 每輪的可疑程度（(分數 − 中位數) / (1.4826 × MAD)，截在 0～z，好的輪次不能抵銷壞的），
-    看過至少 3 輪、平均超過 memory 的也拒絕，用來抓每輪都只差一點、單輪門檻抓不到的攻擊者（只用在 group = 1）。
+    看過至少 3 輪、平均超過 memory 的也拒絕，用來抓每輪都只差一點、單輪門檻抓不到的攻擊者。
+    group > 1 時看不到個別更新，改記「這台這輪所在小組的可疑程度」：每輪重新隨機分組，攻擊者每輪都在壞組裡，
+    誠實 VD 只是偶爾同組；平均夠突出的 VD 之後不再分組、單獨排除一段時間（見 _update_bans），它的組就不再連坐誠實 VD。
     歷史要用穩定的 VD 身分記：screen 的 ids 把每份訊息對應到它的 VD（伺服器驗過 HMAC 的編號）；同一 VD 同輪多份取最可疑的。
     strata：VD 編號 → 路段類別（例如依交通單位的歷史塞車比例分成「常塞車／順暢」），每類各自算中位數與門檻，
-    避免幾乎不塞車的誠實路段只因為本地沒看過塞車就被當成可疑。需要 ids，只用在 group = 1。"""
+    避免幾乎不塞車的誠實路段只因為本地沒看過塞車就被當成可疑。需要 ids，只用在 group = 1。
+    contrast > 0：score 改回傳 (塞車時段誤差, 順暢時段誤差)。隱藏塞車的攻擊者塞車時段變差、順暢時段反而變好；
+    沒塞車經驗的誠實 VD 則是兩邊都差。判斷改用 塞車 robust z − contrast × min(順暢 robust z, 1)：
+    順暢時段比別人好的加重懷疑，兩邊都差的最多寬容 contrast（上限 1，故意弄差順暢時段換不到更多寬容）；
+    塞車誤差本身至少要比中位數差 z/2 個 MAD 才會被擋。只用在 group = 1。"""
 
     def __init__(self, score: Callable[[dict], float], z: float = 3.0, min_updates: int = 3, margin: float = 0.0,
-                 group: int = 1, seed: int = 0, memory: float = 0.0, strata: dict | None = None):
+                 group: int = 1, seed: int = 0, memory: float = 0.0, strata: dict | None = None,
+                 contrast: float = 0.0, secret: bool = False):
         self.score, self.z, self.min_updates, self.margin, self.group = score, z, min_updates, margin, group
+        self.contrast, self.last_free = contrast, {}
+        if contrast > 0 and group > 1:
+            raise ValueError("validation-contrast 只能搭配 validation-group = 1（分組時看不到個別 VD）")
         self.memory, self.history, self.strata = memory, {}, strata
         if strata and group > 1:
             raise ValueError("validation-strata 只能搭配 validation-group = 1")
-        if memory > 0 and group > 1:
-            raise ValueError("validation-memory 只能搭配 validation-group = 1（分組時看不到個別 VD）")
-        self.rng = np.random.default_rng(seed + 31337)
+        # secret：分組用作業系統的亂數，攻擊者無法從設定檔的 seed 算出自己會和誰同組（代價是不能重現）
+        if secret and group <= 1:
+            raise ValueError("validation-secret-groups 需要 validation-group > 1（不分組就沒有分組可以藏）")
+        self.secret = secret
+        self.rng = np.random.default_rng(secrets.randbits(128) if secret else seed + 31337)
         self.last_scores: dict = {}
+        self.banned: dict = {}  # 分組＋記憶：VD → 排除到第幾輪
+        self._strikes: dict = {}
+        self._round = 0
 
-    def _score(self, a: dict) -> float:
+    def _update_bans(self):
+        """分組＋記憶：看過至少 8 輪、平均可疑程度超過 memory，而且在所有 VD 的平均裡也明顯突出（中位數 + z × MAD）
+        才排除；只看絕對門檻時，誠實 VD 碰巧常和攻擊者同組也會被永久排除。排除 16 輪後清掉紀錄重新觀察，
+        回來後只要 3 輪就再判斷一次（不用重等 8 輪），再被排除時期限加倍（16、32、64…輪）：
+        誠實 VD 能回來，一直作怪的攻擊者大部分時間都在外面。"""
+        for vd, until in list(self.banned.items()):
+            if self._round >= until:
+                del self.banned[vd]
+                self.history[vd] = deque(maxlen=HISTORY)
+        means = {vd: float(np.mean(h)) for vd, h in self.history.items() if len(h) >= 8 and vd not in self.banned}
+        if len(means) < self.min_updates:
+            return
+        m = np.array(list(means.values()))  # 比較基準只用看滿 8 輪的 VD
+        means |= {vd: float(np.mean(h)) for vd, h in self.history.items()
+                  if vd in self._strikes and 3 <= len(h) < 8 and vd not in self.banned}
+        med = float(np.median(m))
+        limit = max(self.memory, med + self.z * float(np.median(np.abs(m - med))) * 1.4826)
+        for vd, mu in means.items():
+            if mu <= limit and vd in self._strikes and len(self.history[vd]) >= 8:
+                del self._strikes[vd]  # 回來後乾淨地過了 8 輪：之前的紀錄不再加重
+            if mu > limit:
+                self._strikes[vd] = self._strikes.get(vd, 0) + 1
+                self.banned[vd] = self._round + 16 * 2 ** (self._strikes[vd] - 1)
+
+    def _score(self, a: dict):
         try:
-            return float(self.score(a))
-        except (RuntimeError, ValueError, KeyError, TypeError):  # 形狀或參數名稱不符
-            return float("nan")
+            s = self.score(a)
+            return (float(s[0]), float(s[1])) if self.contrast > 0 else float(s)
+        except (RuntimeError, ValueError, KeyError, TypeError, IndexError):  # 形狀或參數名稱不符
+            return (float("nan"), float("nan")) if self.contrast > 0 else float("nan")
 
     def screen(self, updates: dict[int, dict], ids: dict | None = None) -> set[int]:
+        if self.group > 1 and self.memory > 0 and ids is None:
+            raise ValueError("分組＋跨輪記憶需要每份訊息的 VD 編號（ids）")
+        out_pre: set = set()
+        if self.group > 1:
+            if self.memory > 0:
+                self._round += 1
+                self._update_bans()
+                # 同一個 VD 編號這輪送了不只一份：全部拒絕，歷史只記一筆最可疑
+                n_of = Counter(ids[p] for p in updates)
+                out_pre = {p for p in updates if n_of[ids[p]] > 1 or ids[p] in self.banned}
+                for vd in {ids[p] for p in out_pre if n_of[ids[p]] > 1}:
+                    self.history.setdefault(vd, deque(maxlen=HISTORY)).append(self.z)
+            # 參數名稱與形狀是公開資訊，分組前就個別擋掉格式不對的，免得整組變 nan、連坐誠實 VD
+            shape = {p: tuple((k, np.shape(v)) for k, v in sorted(a.items())) for p, a in updates.items()}
+            common = Counter(shape.values()).most_common(1)[0][0] if shape else None
+            odd = {p for p in updates if shape[p] != common and p not in out_pre}
+            if self.memory > 0:
+                for p in odd:
+                    self.history.setdefault(ids[p], deque(maxlen=HISTORY)).append(self.z)
+            out_pre |= odd
+            updates = {p: a for p, a in updates.items() if p not in out_pre}
         if self.group > 1 and len(updates) >= 2 * self.group:
             keys = [list(updates)[i] for i in self.rng.permutation(len(updates))]
             groups = [keys[i:i + self.group] for i in range(0, len(keys), self.group)]
@@ -299,12 +394,28 @@ class ValidationFilter:
                 try:
                     avg = {k: np.mean([np.asarray(updates[m][k], np.float64) for m in members], axis=0)
                            for k in updates[members[0]]}
-                except (ValueError, KeyError):  # 組內形狀或參數名稱不一致
+                except (ValueError, TypeError):  # 上游格式檢查之外的最後一道防線
                     avg = None
                 gs[g] = self._score(avg) if avg is not None else float("nan")
             self.last_scores = {m: gs[g] for g, members in enumerate(groups) for m in members}
-            return {m for g in self._outliers(gs) for m in groups[g]}
+            if self.memory > 0:
+                v = np.array([s for s in gs.values() if np.isfinite(s)])
+                med = float(np.median(v)) if len(v) else 0.0
+                mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9 if len(v) else 1.0
+                for g, members in enumerate(groups):
+                    # 組分數算不出來（例如有人交了讓模型輸出變 nan 的權重）也記最可疑：作怪的那台每輪都在這種組裡，
+                    # 會被相對離群的規則單獨挑出來；誠實 VD 只是偶爾同組，平均不會突出
+                    zp = min(max((gs[g] - med) / mad, 0.0), self.z) if np.isfinite(gs[g]) else self.z
+                    for m in members:
+                        self.history.setdefault(ids[m], deque(maxlen=HISTORY)).append(zp)
+            return out_pre | {m for g in self._outliers(gs) for m in groups[g]}
+        if self.group > 1:  # 太少份不夠分組，退回個別檢查（不記跨輪歷史）；已排除、重複、格式不對的照樣拒絕
+            self.last_scores = {p: self._score(a) for p, a in updates.items()}
+            return out_pre | self._outliers(self.last_scores)
         self.last_scores = {p: self._score(a) for p, a in updates.items()}
+        if self.contrast > 0:
+            self.last_free = {p: s[1] for p, s in self.last_scores.items()}
+            self.last_scores = {p: s[0] for p, s in self.last_scores.items()}
         mem_ids = ids if self.memory > 0 else None
         if not self.strata:
             return self._outliers(self.last_scores, mem_ids)
@@ -329,13 +440,30 @@ class ValidationFilter:
         mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9
         limit = med + max(self.z * mad, self.margin * abs(med))
         out = bad | {p for p, s in scores.items() if p not in bad and s > limit}
+        if self.contrast > 0:
+            fv = np.array([self.last_free.get(p, np.nan) for p in scores])
+            fv = fv[np.isfinite(fv)]
+            fmed = float(np.median(fv)) if len(fv) else 0.0
+            # MAD 下限：順暢誤差幾乎一樣時，不能把一點點差距放大成很多個 MAD
+            fmad = max(float(np.median(np.abs(fv - fmed))) * 1.4826, 1e-3 * abs(fmed), 1e-9) if len(fv) else 1.0
+            # 順暢分數算不出來（模型在高車速輸入上壞掉）也算壞掉；參考資料沒塞車樣本時大家都是 nan，就不用這個訊號
+            if len(fv):
+                bad = bad | {p for p in scores if not np.isfinite(self.last_free.get(p, np.nan))}
+            out = bad
+            for p, s in scores.items():
+                fr = self.last_free.get(p, np.nan)
+                fz = min((fr - fmed) / fmad, 1.0) if np.isfinite(fr) else 0.0
+                jz = (s - med) / mad
+                # 塞車誤差至少要差 z/2 個 MAD：順暢時段特別好、塞車時段正常的不算可疑
+                if p not in bad and jz > self.z / 2 and jz - self.contrast * fz > self.z and s > med + self.margin * abs(med):
+                    out = out | {p}
         if ids is not None:
             now: dict = {}
             for p, s in scores.items():
                 zp = self.z if p in bad else min(max((s - med) / mad, 0.0), self.z)
                 now[ids[p]] = max(now.get(ids[p], 0.0), zp)
             for vd, zp in now.items():
-                self.history.setdefault(vd, []).append(zp)
+                self.history.setdefault(vd, deque(maxlen=HISTORY)).append(zp)
             out |= {p for p in scores
                     if len(self.history[ids[p]]) >= 3 and np.mean(self.history[ids[p]]) > self.memory}
             # 同一個 VD 編號這輪送了不只一份：視為異常，全部拒絕（歷史照樣記最可疑的那份）
@@ -425,6 +553,7 @@ class GuardedStrategy(Strategy):
         self._last: dict = {}  # 每個 VD 上一輪的訊息（模擬重送用）
         # VD 編號 ↔ 送出它的節點：第一次通過 HMAC 時綁定（TOFU），之後別的節點拿同一編號（偷來的金鑰）或同節點換編號都拒絕
         self._node_of_pid: dict = {}
+        self._metric_keys: dict = {}  # 上一輪聚合過的指標欄位集合（train／evaluate），同票時用
         self._pid_of_node: dict = {}
         self._global: dict = {}
         self._grid: Grid | None = None
@@ -574,6 +703,9 @@ class GuardedStrategy(Strategy):
             deltas = {id(m): update_delta(arrays_of(m.content["arrays"]), self._global) for m in kept}
             stats["n_rejected"] += sum(d is None for d in deltas.values())
             kept = [m for m in kept if deltas[id(m)] is not None]
+        before = len(kept)
+        kept, self._metric_keys["train"] = _majority_metric_keys(kept, self._metric_keys.get("train"))
+        stats["n_rejected"] += before - len(kept)
         if len(kept) >= 3:
             # 自報的資料筆數超過這輪中位數 10 倍：FedAvg 下等於一台 VD 蓋過其他所有人
             n = {id(m): float(m.content["metrics"]["num-examples"]) for m in kept}
@@ -598,9 +730,11 @@ class GuardedStrategy(Strategy):
             # 以每份訊息為單位評分（不用 VD 自報的編號當鍵），同一編號送兩份也會各自被檢查
             invalid = self.validation_filter.screen({i: arrays_of(m.content["arrays"]) for i, m in enumerate(kept)},
                                                     {i: int(m.content["metrics"]["partition-id"]) for i, m in enumerate(kept)})
-            stats["val_rejected"] = ";".join(sorted(str(int(kept[i].content["metrics"]["partition-id"]))
-                                                    for i in invalid))
-            self.validation_scores.append((server_round, [(int(kept[i].content["metrics"]["partition-id"]), v)
+            stats["val_rejected"] = (f"#{len(invalid)}" if self.validation_filter.secret  # 整組被拒，列編號就洩漏分組
+                                     else ";".join(sorted(str(int(kept[i].content["metrics"]["partition-id"]))
+                                                          for i in invalid)))
+            if not self.validation_filter.secret:  # 分組分數連同編號寫出去就能還原分組
+                self.validation_scores.append((server_round, [(int(kept[i].content["metrics"]["partition-id"]), v)
                                                           for i, v in self.validation_filter.last_scores.items()]))
             kept = [m for i, m in enumerate(kept) if i not in invalid]
         if self.norm_cap and self._global:
@@ -872,7 +1006,8 @@ class GuardedStrategy(Strategy):
                     seen.add(node)
                     good.append(m)
             ok = good
-        ok = _majority_keyset(_this_round(ok, server_round))
+        ok = _this_round(ok, server_round)  # 自報輪次錯的先拿掉，不參與欄位多數決
+        ok, self._metric_keys["evaluate"] = _majority_metric_keys(ok, self._metric_keys.get("evaluate"))
         if self.on_round:
             self.on_round(server_round, {"n_eval_rejected": len(replies) - len(ok)})
         return self.inner.aggregate_evaluate(server_round, ok)

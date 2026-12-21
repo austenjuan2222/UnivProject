@@ -30,7 +30,7 @@ def aggregate_train(replies: list[dict]) -> dict:
            "n_diverged": sum(int(r.get("diverged", 0)) for r in replies)}
     if replies and all("local-mae-kmh" in r and "num-test" in r for r in replies):
         tot = sum(float(r["num-test"]) for r in replies)
-        if tot:  # 只剩 0 筆測試資料的回覆時沒有分母，略過
+        if tot:  # 只剩 0 筆測試資料的回覆時沒有分母，略過（和沒有回報本地 MAE 時一樣不寫這欄）
             out["local_mae_kmh"] = sum(float(r["num-test"]) * float(r["local-mae-kmh"]) for r in replies) / tot
     # Edge 運算成本：每個 VD 每輪上傳的模型大小，對比「把原始訓練資料傳上雲」的大小
     if replies and all("upload-bytes" in r for r in replies):
@@ -131,10 +131,18 @@ class RunLogger:
         """可用性：少欄位或 MSE 為負的回覆不記錄（不然紀錄程式會讓整個伺服器當掉），並發出警告。"""
         def ok(r):
             need = keys + (("jam-mae-kmh", "jam-bias-kmh") if "num-jam" in r else ())
-            num = all(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for k in need)
-            ints = all(k not in r or (isinstance(r[k], (int, float)) and math.isfinite(r[k]))
-                       for k in ("round", "diverged", "ft-diverged", "dp-steps"))  # 之後要 int()
-            return num and ints and not float(r.get("mse-kmh", 0)) < 0
+            # 防禦性：伺服器閘道已擋，直接呼叫紀錄時仍不能讓 int(NaN) 或 float([..]) 讓整個伺服器當掉
+            ints = ("round", "partition-id", "num-examples", "dp-steps", "diverged", "ft-diverged")
+            try:
+                if any(k in r and not float(r[k]).is_integer() for k in ints) or any(
+                        not isinstance(v, (int, float)) for v in r.values()):
+                    return False
+            except (TypeError, ValueError, OverflowError):
+                return False
+            # 必要欄位要是數字但不是 bool（True 也是 int）
+            if not all(k in r and not isinstance(r[k], bool) for k in need):
+                return False
+            return not float(r.get("mse-kmh", 0)) < 0
         good = [r for r in replies if ok(r)]
         if len(good) < len(replies):
             warnings.warn(f"{phase}：{len(replies) - len(good)} 份回覆欄位不完整，沒有記錄")
