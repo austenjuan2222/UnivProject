@@ -124,7 +124,8 @@ def test_mec_sim_script_runs_and_two_level_fedavg_matches_flat(tmp_path):
     spec = importlib.util.spec_from_file_location("mec_sim", Path(__file__).parents[1] / "scripts" / "mec_sim.py")
     sim = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sim)
-    data = _toy_data(tmp_path / "data_toy") if (tmp_path / "data_toy").mkdir() is None else None
+    (tmp_path / "data_toy").mkdir()
+    data = _toy_data(tmp_path / "data_toy")
     out = tmp_path / "out"
     sim.main(["--data-dir", str(data), "--out", str(out), "--rounds", "2", "--seeds", "1",
               "--configs", "flat-fedavg", "mec:direction-fedavg", "mec:direction-multikrum-secagg",
@@ -135,3 +136,65 @@ def test_mec_sim_script_runs_and_two_level_fedavg_matches_flat(tmp_path):
     assert abs(mae["flat-fedavg"] - mae["mec:direction-fedavg"]) < 1e-4
     assert {r["cloud_uploads_per_round"] for r in rows} == {"6", "2"}
     assert "回程流量" in (out / "summary.md").read_text(encoding="utf-8")
+
+
+def test_cap_norms_bounds_long_updates():
+    from mec import cap_norms
+    U = np.array([[1.0, 0], [0, 1.0], [0, 1.2], [30.0, 40.0]])
+    out, n = cap_norms(U, 2.0)
+    assert n == 1
+    med = np.median(np.linalg.norm(U, axis=1))
+    assert np.linalg.norm(out[3]) == pytest.approx(2 * med)
+    np.testing.assert_allclose(out[3] / np.linalg.norm(out[3]), [0.6, 0.8])  # 方向不變
+    np.testing.assert_array_equal(out[:3], U[:3])
+    assert cap_norms(U, 0)[1] == 0
+    with pytest.raises(ValueError):
+        cap_norms(U, 0.5)
+
+
+def test_norm_cap_limits_damage_when_attackers_exceed_group_f():
+    """3 台壞 VD 擠在同一個 8 台的轄區（Multi-Krum 只能假設 f=2），漏一台；加長度上限後傷害有上限。"""
+    vds = [f"VD-N1-{'N' if i < 8 else 'S'}-{i:.3f}-M-L" for i in range(16)]
+    rng = np.random.default_rng(5)
+    U = rng.normal(0, 0.01, size=(16, 20)) + 0.1
+    U[[0, 1, 2]] = -50.0
+    groups = assign_mec(vds, "direction")
+    bad, _ = hierarchical_round(U, np.ones(16), groups, "multikrum", f=3)
+    capped, _ = hierarchical_round(U, np.ones(16), groups, "multikrum", f=3, norm_cap=2.0)
+    assert np.abs(bad - 0.1).max() > 1.0
+    assert np.abs(capped - 0.1).max() < np.abs(bad - 0.1).max() / 5
+
+
+def test_offline_mec_is_skipped():
+    U = np.ones((4, 3))
+    out, info = hierarchical_round(U, np.ones(4), [[0, 1], [], [2, 3]])
+    assert info["cloud_uploads"] == 2
+    np.testing.assert_allclose(out, 1.0)
+    with pytest.raises(ValueError):
+        hierarchical_round(U, np.ones(4), [[], []])
+
+
+def test_mec_sim_with_5g_loss_runs(tmp_path):
+    import csv
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("mec_sim", Path(__file__).parents[1] / "scripts" / "mec_sim.py")
+    sim = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sim)
+    (tmp_path / "d").mkdir()
+    data = _toy_data(tmp_path / "d")
+    out = tmp_path / "o"
+    sim.main(["--data-dir", str(data), "--out", str(out), "--rounds", "3", "--seeds", "1",
+              "--configs", "flat-fedavg", "mec:direction-fedavg", "--vd-loss", "0.3", "--cell-outage", "0.2",
+              "--cells", "size:2"])
+    rows = list(csv.DictReader(open(out / "summary.csv", encoding="utf-8")))
+    mae = {r["config"]: float(r["mae_kmh"]) for r in rows}
+    # 同樣的遺失樣式下，兩層 FedAvg 仍等於單層
+    assert abs(mae["flat-fedavg"] - mae["mec:direction-fedavg"]) < 1e-4
+
+
+def test_multikrum_group_with_too_few_vds_falls_back_to_average():
+    U = np.array([[1.0, 1.0], [3.0, 3.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    out, info = hierarchical_round(U, np.ones(5), [[0, 1], [2, 3, 4]], "multikrum", f=1)
+    assert info["fallback_groups"] == 1
+    np.testing.assert_allclose(out, [0.8, 0.8])

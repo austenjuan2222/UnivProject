@@ -98,13 +98,32 @@ def group_f(n: int, f: int) -> int:
     return max(0, min(f, (n - 3) // 2))
 
 
-def aggregate_group(U: np.ndarray, w: np.ndarray, how: str, f: int = 0) -> tuple[np.ndarray, list[int]]:
-    """回傳（聚合結果, 被採用的列索引）。"""
+def cap_norms(U: np.ndarray, cap: float) -> tuple[np.ndarray, int]:
+    """把長度超過「本組中位數 × cap」的更新縮回這個長度（方向不變），回傳（新更新, 被縮的份數）。
+    MEC 轄區太小、Multi-Krum 能假設的 f 不夠時，漏網的惡意更新至多和誠實更新一樣長，傷害有上限。"""
+    U = np.asarray(U, dtype=np.float64)
+    if cap <= 0 or len(U) == 0:
+        return U, 0
+    if cap < 1:
+        raise ValueError(f"norm cap 要 ≥ 1（中位數的倍數），收到 {cap}")
+    norms = np.linalg.norm(U, axis=1)
+    limit = cap * float(np.median(norms))
+    over = norms > limit
+    scale = np.where(over, limit / np.maximum(norms, 1e-12), 1.0)
+    return U * scale[:, None], int(over.sum())
+
+
+def aggregate_group(U: np.ndarray, w: np.ndarray, how: str, f: int = 0,
+                    norm_cap: float = 0.0) -> tuple[np.ndarray, list[int]]:
+    """回傳（聚合結果, 被採用的列索引）。norm_cap > 0 時先做長度上限再聚合。"""
+    U, _ = cap_norms(U, norm_cap)
     if how == "fedavg":
         return fedavg(U, w), list(range(len(U)))
     if how == "median":
         return median(U), list(range(len(U)))
     if how == "multikrum":
+        if len(U) < krum_need(0):  # 斷線後只剩 1～2 台：Multi-Krum 無法定義，改用平均（norm_cap 仍有效）
+            return fedavg(U, w), list(range(len(U)))
         return multikrum(U, w, f)
     raise ValueError(f"未知的聚合方式：{how}（可用 fedavg、median、multikrum）")
 
@@ -131,19 +150,24 @@ def secure_cloud_average(mec_vecs: list[np.ndarray], mec_weights: list[float], r
 
 
 def hierarchical_round(U: np.ndarray, w: np.ndarray, groups: list[list[int]], mec_agg: str = "fedavg",
-                       f: int = 0, cloud: str = "fedavg", rnd: int = 0, run: int = 0) -> tuple[np.ndarray, dict]:
+                       f: int = 0, cloud: str = "fedavg", rnd: int = 0, run: int = 0,
+                       norm_cap: float = 0.0) -> tuple[np.ndarray, dict]:
     """一輪兩層聚合。U：每台 VD 的更新量（相對全域模型，形狀 (n_vd, d)），w：樣本數。
 
-    MEC 層用 mec_agg（Multi-Krum 的 f 依組大小自動降到可行值）；雲端依「每台 MEC 被採用 VD 的樣本數」加權，
+    groups 只放本輪有回應的 VD（空的組＝這台 MEC 本輪掉線，直接略過）。
+    MEC 層用 mec_agg（Multi-Krum 的 f 依組大小自動降到可行值；norm_cap > 0 時先限制每份更新的長度）；雲端依「每台 MEC 被採用 VD 的樣本數」加權，
     cloud="fedavg" 明文合併，cloud="secagg" 用成對遮罩，雲端只看得到加總。
     回傳（全域更新量, 資訊：各 MEC 採用的 VD、實際用的 f、雲端收到幾份、定點截斷數）。
     """
     U = np.asarray(U, dtype=np.float64)
     w = np.asarray(w, dtype=np.float64)
+    groups = [list(g) for g in groups if len(g)]
+    if not groups:
+        raise ValueError("本輪沒有任何 MEC 回應")
     vecs, weights, used, fs = [], [], [], []
     for g in groups:
         fg = group_f(len(g), f) if mec_agg == "multikrum" else 0
-        v, sel = aggregate_group(U[g], w[g], mec_agg, fg)
+        v, sel = aggregate_group(U[g], w[g], mec_agg, fg, norm_cap)
         vecs.append(v)
         used.append([g[s] for s in sel])
         weights.append(float(w[[g[s] for s in sel]].sum()))
@@ -155,7 +179,9 @@ def hierarchical_round(U: np.ndarray, w: np.ndarray, groups: list[list[int]], me
         out = fedavg(np.stack(vecs), np.asarray(weights))
     else:
         raise ValueError(f"未知的雲端合併方式：{cloud}（可用 fedavg、secagg）")
-    return out, {"used": used, "f_per_mec": fs, "cloud_uploads": len(groups), "secagg_clipped": clipped}
+    small = sum(1 for g in groups if mec_agg == "multikrum" and len(g) < krum_need(0))
+    return out, {"used": used, "f_per_mec": fs, "cloud_uploads": len(groups), "secagg_clipped": clipped,
+                 "fallback_groups": small}
 
 
 def backhaul(n_vd: int, groups: list[list[int]], n_params: int, bytes_per_value: int = 4) -> dict:

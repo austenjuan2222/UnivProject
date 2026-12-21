@@ -1877,20 +1877,24 @@ NB-IoT 走授權頻段、沒有工作週期限制，上行速率約數十 kbps�
 
 | 問題 | 兩層的做法 |
 |---|---|
-| 雲端每輪收太多份更新 | 32 台 VD → 2 台 MEC（北向／南向）只剩 2 份，回程流量少 94%；每 8 台一台 MEC 是 4 份，少 88% |
+| 雲端每輪收太多份更新 | 32 台 VD → 2 台 MEC（沿線每 16 台一台）只剩 2 份，回程流量少 94%；每 8 台一台 MEC 是 4 份，少 88% |
 | Multi-Krum 和安全聚合只能二選一 | MEC 層看轄區內個別 VD 的更新做 Multi-Krum，MEC → 雲端改用成對遮罩安全聚合（`secagg.mask_update`），雲端只看到加總 |
 | 分層會不會讓準確度變差 | 兩層都依樣本數加權時，數學上等於單層 FedAvg（`tests/test_mec.py` 驗證到 1e-12），差別只在流量與防禦放在哪一層 |
 | ε 會不會變 | record-level DP-SGD 在 VD 端完成，之後的聚合都是後處理，各 VD 的 ε 不變 |
 
 限制（合成資料煙霧測試已看到，真實資料待確認）：一台 MEC 只看得到轄區內 n 份更新，Multi-Krum 能假設的被入侵台數上限是 (n−3)/2。
-被入侵的 VD 若**集中在同一台 MEC**、超過那一組的上限，多出來的就擋不住（合成資料 16 台、5 輪、2 seed，3 台集中在同一個 8 台的轄區時：兩層 MAE 2.75、單層 Multi-Krum 1.86、naive 1.98；合成資料只供測試，不能當報告數字）。
-所以 MEC 轄區要夠大（每組至少 2f+3 台），32 台時用北向／南向分組，每組 16 台可假設 f ≤ 6。
+被入侵的 VD 若**集中在同一台 MEC**、超過那一組的上限，多出來的就擋不住（合成資料 16 台、5 輪、3 seed，3 台集中在同一個 8 台的轄區時：兩層 MAE 2.59、單層 Multi-Krum 1.88、naive 1.98；合成資料只供測試，不能當報告數字）。
+對策有兩個：MEC 轄區要夠大（每組至少 2f+3 台；`processed_28d_32` 的 32 台都是北向，用 `size:16` 每組可假設 f ≤ 6），或在 MEC 層先做長度上限（設定名稱加 `-cap`，上限＝轄區中位數 × 2，和 README 的 `norm-cap=2` 同一個做法）。同樣的合成資料情境加上長度上限後，兩層 MAE 由 2.59 降到 1.90，和單層 Multi-Krum 的 1.88 差 +0.015／+0.023／+0.018，小於 seed 間差距（3 seed、5 輪）。
 
 ```bash
 # 桌機、真實資料 32 VD：無攻擊（確認兩層不傷準確度）
 python scripts/mec_sim.py --data-dir data/processed_28d_32 --seeds 1 2 3 --rounds 20 --out results/mec_clean
-# 有攻擊：--attack-ids 是 manifest 編號；挑不同方向的編號＝分散，挑同方向的＝集中在同一台 MEC
-python scripts/mec_sim.py --data-dir data/processed_28d_32 --attack-ids 3,9,14 --out results/mec_attack3
+# 有攻擊：分散在各台 MEC vs 集中在同一台 MEC（最壞情況）
+python scripts/mec_sim.py --data-dir data/processed_28d_32 --attack-spread 6 --out results/mec_spread6
+python scripts/mec_sim.py --data-dir data/processed_28d_32 --attack-concentrate 8 --out results/mec_conc8
+# 5G 無線不穩：每台 VD 每輪 10% 上行遺失、每格基地台（8 台 VD）每輪 5% 整格斷線
+python scripts/mec_sim.py --data-dir data/processed_28d_32 --vd-loss 0.1 --cell-outage 0.05 --out results/mec_loss
+# 或一次跑完：powershell -ExecutionPolicy Bypass -File scripts/run_mec_desktop.ps1
 ```
 
 輸出 `summary.csv`（每個設定、每個 seed 一列）與 `summary.md`（配對差值、是否顯著、回程流量）。
