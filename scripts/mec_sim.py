@@ -220,7 +220,7 @@ def main(argv=None):
                ("不顯著" if not diffs or max(abs(x) for x in diffs) < spread or
                 not (all(x > 0 for x in diffs) or all(x < 0 for x in diffs)) else "顯著"))
         lines.append(f"| {cfg} | {rs[0]['cloud_uploads_per_round']} | {rs[0]['f_used']} | {np.mean([r['mae_kmh'] for r in rs]):.3f} | "
-                     f"{' / '.join(f'{r['mae_kmh']:.3f}' for r in rs)} | "
+                     f"{' / '.join(format(r['mae_kmh'], '.3f') for r in rs)} | "
                      f"{' / '.join(f'{x:+.3f}' for x in diffs)} | {sig} |")
     if any(int(x) < a.byzantine_f for r in rows if "multikrum" in r["config"] for x in r["f_used"].split("/")):
         lines += ["", f"⚠ 有 MEC 轄區太小，Multi-Krum 只能假設少於 {a.byzantine_f} 台被入侵（每組至少要 2f+3 台）；"
