@@ -18,6 +18,7 @@ from collections import Counter, deque
 import secrets
 import numpy as np
 from flwr.app import Array, ArrayRecord, ConfigRecord, Message, MetricRecord, RecordDict
+from flwr.common.differential_privacy import get_norm
 from flwr.serverapp import Grid
 from flwr.serverapp.strategy import Strategy
 
@@ -105,6 +106,25 @@ def verify_reply(c: RecordDict, rnd: int, vd_keys: dict, run: int = 0) -> bool:
     return bool(tag) and key is not None and verify_update(key, arrays, rnd, pid, tag, _meta(c), run)
 
 
+def _this_round(msgs: list[Message], rnd: int) -> list[Message]:
+    """指標自報的輪次要等於伺服器的輪次：簽章綁的是伺服器輪次，自報 round 錯了紀錄會寫進別輪（之前已檢查是有限整數）。"""
+    return [m for m in msgs if m.content["metrics"].get("round", rnd) == rnd]
+
+
+def _majority_keyset(msgs: list[Message]) -> list[Message]:
+    """Flower 的 FedAvg 要求所有回覆的指標鍵完全相同，否則拋例外讓整次訓練中止：合法簽章多／少一個欄位就能做到。
+    只留多數回覆的鍵集合（假設誠實 VD 佔多數，和穩健聚合的前提一樣）。"""
+    sets = [frozenset(m.content["metrics"].keys()) for m in msgs]
+    if not sets:
+        return msgs
+    top = max(set(sets), key=sets.count)
+    return [m for m, k in zip(msgs, sets) if k == top]
+
+
+_COUNT_METRICS = {"round": 2**31, "diverged": 1, "ft-diverged": 1, "dp-steps": 2**53, "num-test": 2**31,
+                  "num-jam": 2**31}
+
+
 def _well_formed_metrics(c: RecordDict) -> bool:
     """編號與 num-examples（FedAvg 的加權）都要是正整數。"""
     try:
@@ -117,6 +137,10 @@ def _well_formed_metrics(c: RecordDict) -> bool:
         return False
     # 其餘指標（train-loss、mae-kmh…）也要是純量：HMAC 簽得了列表，紀錄時 float([0.5]) 會讓整輪當掉；NaN 照留（模型發散要記錄）
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
+        return False
+    # 之後會被 int() 或當加權的計數欄位：NaN／inf／小數會讓紀錄當掉或把平均變 NaN（各欄位自己的上限，例如 diverged 只能 0／1）
+    if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= hi)
+               for k, hi in _COUNT_METRICS.items()):
         return False
     pid, n = float(raw[0]), float(raw[1])
     if raw[2] != 1:  # client-level DP 的等權平均：只能是 1
@@ -159,8 +183,9 @@ def _secagg_metrics_ok(c: RecordDict) -> bool:
     """安全聚合指標有 HMAC，但持合法金鑰的 VD 可簽 NaN、列表、31.5、1e308：之後 int(float()) 或加總溢位會讓整輪當掉，先擋。
     這些欄位都是非負整數（self-tag 是 48 位元雜湊），2^53 以內 float 也表示得精確。"""
     m = c["metrics"]
+    # frac-bits 是唯一可以為負的（伺服器接受 -8～bits-2），其餘都是非負
     return all(k not in m or (isinstance(m[k], (int, float)) and math.isfinite(m[k]) and float(m[k]).is_integer()
-                              and 0 <= m[k] <= 2**53)
+                              and (-8 if k == "secagg-frac-bits" else 0) <= m[k] <= 2**53)
                for k in _SECAGG_INT_METRICS)
 
 
@@ -218,6 +243,10 @@ def screen_replies(contents: list[RecordDict], rnd: int, vd_keys: dict, verify: 
 def update_delta(local: dict, global_: dict) -> np.ndarray | None:
     """VD 上傳減全域模型，攤平成一條向量；參數名稱、形狀不符或含 NaN／inf 時回傳 None。"""
     if local.keys() != global_.keys() or any(local[k].shape != global_[k].shape for k in local):
+        return None
+    # 型別也要一樣：FedAvg 用第一份更新的型別當累加器，float64 排第一會讓全域模型變 float64、所有 VD 拒收
+    # 安全聚合的遮罩更新是 uint32（kind 'u'），不在此限
+    if any(local[k].dtype.kind == "f" and local[k].dtype != global_[k].dtype for k in local):
         return None
     d = np.concatenate([np.ravel(local[k] - global_[k]) for k in global_])
     # 先轉成聚合用的 float32 再看：float64 的 1e300 本身有限，轉過去就變 inf
@@ -725,6 +754,14 @@ class GuardedStrategy(Strategy):
                     stats["n_clipped"] += 1
             stats["clipped"] = ";".join(sorted(str(int(m.content["metrics"]["partition-id"]))
                                                for m in kept if norms[id(m)] > limit))
+        same_keys = _majority_keyset(_this_round(kept, server_round))
+        stats["n_rejected"] += len(kept) - len(same_keys)
+        kept = same_keys
+        if hasattr(self.inner, "clipping_norm") and self._global:
+            # Flower 裁剪算 C／範數（同樣的 float32 算法）：送回原封不動的全域模型、或平方後下溢的差值，會除以零讓整輪中止
+            nz = [m for m in kept if get_norm([m.content["arrays"][k].numpy() - self._global[k] for k in self._global]) > 0]
+            stats["n_rejected"] += len(kept) - len(nz)
+            kept = nz
         if self.secure_agg_clients:
             ok = [m for m in kept if _secagg_metrics_ok(m.content)]
             stats["n_rejected"] += len(kept) - len(ok)  # 和 HMAC 不符一樣算被拒絕（復原規則會依此決定能不能交出種子）
@@ -781,6 +818,16 @@ class GuardedStrategy(Strategy):
             # 內層只用來彙整指標（它對遮罩後參數的平均沒有意義，直接丟掉）
             _, metrics = self.inner.aggregate_train(server_round, kept)
             return arrays, metrics
+        if self._global:
+            # 簽章與閘道都依名稱比對，DP 裁剪與聚合卻依位置：照全域模型的鍵順序重排
+            for m in kept:
+                a = m.content["arrays"]
+                m.content["arrays"] = ArrayRecord({k: a[k] for k in self._global})
+        if hasattr(self.inner, "num_sampled_clients"):
+            # client-level DP 的雜訊是 σ·C／n，前提是等權平均。FedAvg 依筆數加權，敏感度是 C×最大權重：
+            # n 取「總筆數／最大筆數」（等權時就是採用人數）。被擋掉的回覆不在平均裡，也不能照原定人數算
+            w = [float(m.content["metrics"]["num-examples"]) for m in kept]
+            self.inner.num_sampled_clients = sum(w) / max(w)
         return self.inner.aggregate_train(server_round, kept)
 
     def _seal_pair(self, pid: int):
@@ -959,6 +1006,7 @@ class GuardedStrategy(Strategy):
                     seen.add(node)
                     good.append(m)
             ok = good
+        ok = _this_round(ok, server_round)  # 自報輪次錯的先拿掉，不參與欄位多數決
         ok, self._metric_keys["evaluate"] = _majority_metric_keys(ok, self._metric_keys.get("evaluate"))
         if self.on_round:
             self.on_round(server_round, {"n_eval_rejected": len(replies) - len(ok)})

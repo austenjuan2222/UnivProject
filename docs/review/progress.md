@@ -2,6 +2,8 @@
 
 更新：2026-11-26（第 7 回合後，合併進 `claude/lecture-optimize-loop`）。之後請審查這個分支：它包含 main 上的第 61～72 項與 README 改版。
 
+2026-12-21 合併說明：`claude/codex-review-loop` 分支另外跑了一輪 Codex 第 8～15 回合，和 main 的第 8～13 回合同名但內容不同，移到 `docs/review/codex-review-loop/`；`docs/review/round-08.md`～`round-13.md` 是 main 那一輪。
+
 ## 已完成（摘要在 README 第 5 節，細節在 docs/EXPERIMENTS.md）
 - 真實資料：國道 1 號 VD，8／32／256 個 VD，14～28 天；5 分鐘聚合。
 - DP：record-level DP-SGD（Opacus），ε 自算並與 Opacus accountant 互驗；選用 client-level DP。
