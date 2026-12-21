@@ -1869,6 +1869,32 @@ NB-IoT 走授權頻段、沒有工作週期限制，上行速率約數十 kbps�
 3. 要注意的地方：微調多花了 3 個 epoch 和一些隱私預算（ε 2.37→2.54）；微調學習率 0.05 沿用先前設定，沒有重新用驗證集挑。
    第一次用聯邦式的學習率 0.2 跑集中式時結果是 2.323，看起來很差，重新挑學習率後才是 2.151，所以比較不同訓練方式時，超參數要分開調。
 
+### 5G MEC 兩層聚合（2026-12-21，程式完成，真實資料數字待桌機跑）
+
+把部署場景放到 5G：VD 經 mMTC 切片上傳到就近基地台旁的 MEC（行動邊緣運算）伺服器，MEC 先聚合轄區內的 VD，
+再把**一份**結果經回程網路送到雲端。程式在 `mec.py`，實驗腳本 `scripts/mec_sim.py`（VD 端用 `edge_numpy` 的 DP-SGD，
+不經 Flower；單層對照組在同一支腳本內用同一份程式重跑）。
+
+| 問題 | 兩層的做法 |
+|---|---|
+| 雲端每輪收太多份更新 | 32 台 VD → 2 台 MEC（北向／南向）只剩 2 份，回程流量少 94%；每 8 台一台 MEC 是 4 份，少 88% |
+| Multi-Krum 和安全聚合只能二選一 | MEC 層看轄區內個別 VD 的更新做 Multi-Krum，MEC → 雲端改用成對遮罩安全聚合（`secagg.mask_update`），雲端只看到加總 |
+| 分層會不會讓準確度變差 | 兩層都依樣本數加權時，數學上等於單層 FedAvg（`tests/test_mec.py` 驗證到 1e-12），差別只在流量與防禦放在哪一層 |
+| ε 會不會變 | record-level DP-SGD 在 VD 端完成，之後的聚合都是後處理，各 VD 的 ε 不變 |
+
+限制（合成資料煙霧測試已看到，真實資料待確認）：一台 MEC 只看得到轄區內 n 份更新，Multi-Krum 能假設的被入侵台數上限是 (n−3)/2。
+被入侵的 VD 若**集中在同一台 MEC**、超過那一組的上限，多出來的就擋不住（合成資料 16 台、5 輪、2 seed，3 台集中在同一個 8 台的轄區時：兩層 MAE 2.75、單層 Multi-Krum 1.86、naive 1.98；合成資料只供測試，不能當報告數字）。
+所以 MEC 轄區要夠大（每組至少 2f+3 台），32 台時用北向／南向分組，每組 16 台可假設 f ≤ 6。
+
+```bash
+# 桌機、真實資料 32 VD：無攻擊（確認兩層不傷準確度）
+python scripts/mec_sim.py --data-dir data/processed_28d_32 --seeds 1 2 3 --rounds 20 --out results/mec_clean
+# 有攻擊：--attack-ids 是 manifest 編號；挑不同方向的編號＝分散，挑同方向的＝集中在同一台 MEC
+python scripts/mec_sim.py --data-dir data/processed_28d_32 --attack-ids 3,9,14 --out results/mec_attack3
+```
+
+輸出 `summary.csv`（每個設定、每個 seed 一列）與 `summary.md`（配對差值、是否顯著、回程流量）。
+
 ## 5. 測試
 
 ```bash
@@ -1896,6 +1922,7 @@ security.py        HMAC 更新驗證、Ed25519 模型簽章、攻擊與斷線模
 guard.py           伺服器端安全閘道（驗簽、剔除斷線 VD、模擬中間人、安全聚合加總）
 secagg.py          安全聚合：X25519 成對遮罩
 compress.py        上傳壓縮：更新量隨機捨入量化
+mec.py             5G MEC 兩層聚合：VD 分組、MEC 層 Multi-Krum、MEC → 雲端安全聚合、回程流量
 results_log.py     指標彙整與 CSV/JSON 輸出
 scripts/quick_ablation.py  不經 Flower 的快速消融實驗（預測距離、個人化、成員推論攻擊、相鄰 VD、集中式／各自訓練對照）
 scripts/           下載、前處理、合成資料、Flower 設定、實驗、畫圖、煙霧測試
