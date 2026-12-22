@@ -182,6 +182,7 @@ q 取自 Opacus `DPDataLoader.sample_rate`（Poisson 取樣的真實機率 = 1/�
   MEC 層做 Multi-Krum、MEC → 雲端做安全聚合，兩者可以同時用。
 - 6 台入侵分散在兩台 MEC：單層 Multi-Krum（f=3）壞掉，兩層 2.172；被入侵的 VD 若集中在同一個轄區超過上限就擋不住。
 - 5G eMBB 每輪通訊約 25 ms；LoRa SF7 約 73 分鐘、SF12 約 40 小時（`scripts/fiveg_budget.py`）。
+- LoRa 與 5G 同條件模擬（非實測）：4 位元一輪，5G 一般約 2 秒、很差約 80 秒，LoRa 台灣 SF9 約 6.8 分鐘；上一行的 25 ms 是理想值（`docs/lora_vs_5g.md`）。
 - LoRa 群播模擬（非實測）：「32 台約 13 分鐘」加上較差條件後約 20 分鐘，且只適用歐洲 SF12；台灣 SF9／SF10 與上傳見 `docs/lora_simulation.md`。
 - 基地台斷線時沿用舊模型：斷 10 輪只多 0.014，退回 naive 多 0.244（`scripts/noniid_divergence.py`）。
 
