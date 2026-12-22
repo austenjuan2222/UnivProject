@@ -41,3 +41,10 @@ def test_model_size_matches_param_count():
 def test_main_runs(capsys):
     assert fb.main() == 0
     assert "MEC 回程" in capsys.readouterr().out
+
+
+def test_federated_upload_is_larger_than_raw_five_minute_speeds():
+    # 不能拿「省流量」當聯邦學習的理由：5 分鐘車速比 20 輪的模型更新還小
+    v = fb.data_vs_model()
+    assert v["原始車速，1 B／筆"] == 6451
+    assert v["原始車速，1 B／筆"] < v["模型更新，4 位元"] < v["原始車速，float32"] < v["模型更新，32 位元"]
