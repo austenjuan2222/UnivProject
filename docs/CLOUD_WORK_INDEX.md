@@ -14,6 +14,7 @@
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
 | 誤差來源與改進（原 claude/weak-spot-fix） | `docs/weak_spot_fix.md`、`docs/reports/weak_spot_2026-12-21/`、`scripts/weak_spot_fix.py` |
 | 弱點改進第二輪：塞車、春節、471 台驗證（分支 claude/optimize-weak-spots） | `docs/weak_spot_v2.md`、`docs/reports/weak_spot_v2_2026-12-22/`、`scripts/weak_spot_v2.py` |
+| LoRa 群播與上傳模擬、報告待更新的 LoRa 說法（分支 claude/project-thread-gje1yp） | `docs/lora_simulation.md`、`docs/reports/lora_sim_2026-12-22/`、`scripts/lpwan_multicast_sim.py` |
 | 智慧物聯網實務課程講義文字（期末說明、智慧交通、Lecture 3/4/6/7） | `docs/course_notes/` |
 | MEC 兩層聚合程式（PR #9，已在 main） | `mec.py`、`scripts/mec_sim.py`、`tests/test_mec.py` |
 | 安全講義缺口：記錄層、事件紀錄、資安 Demo（PR #8，已在 main） | `secure_record.py`、`security_events.py`、`scripts/security_demo.py`、`docs/security_lecture_gaps.md` |
