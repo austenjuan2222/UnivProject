@@ -2,6 +2,7 @@
 
 第 73 項（`docs/nationwide_eval.md`）發現三個弱點：晨峰只比 naive 好 1～2.5%、北段北向（km < 100，往基隆）三週都輸 7～10%、
 塞車（實際 < 60 km/h）時模型 MAE 8.5～9.1 比 naive 7.0～7.2 差。這份記錄誤差從哪來、試了哪些改法、前後比較。
+（2026-12-22 補充：北段北向換成全部 71 台後不再輸 naive，見 `docs/road_n3_eval.md`；本頁仍是 256 台的結果。）
 原始數字在 `docs/reports/weak_spot_2026-12-21/`（`summary.md` 全表、`groups.csv`、`error_sources.csv`）。
 
 ## 結論

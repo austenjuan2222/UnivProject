@@ -12,6 +12,7 @@
 | 5.3 節補充草稿（未放進 Word） | `docs/report_5_3_draft.md` |
 | MEC 兩層聚合實驗結果（12 組） | `docs/reports/mec_2026-12-21/` |
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
+| 國道 3 號、國 1 全部 471 台、三種模型比較（2026-12-22） | `docs/road_n3_eval.md`、`docs/reports/roads_2026-12-22/`、`scripts/road_model_compare.py` |
 | 誤差來源與改進（原 claude/weak-spot-fix） | `docs/weak_spot_fix.md`、`docs/reports/weak_spot_2026-12-21/`、`scripts/weak_spot_fix.py` |
 | 智慧物聯網實務課程講義文字（期末說明、智慧交通、Lecture 3/4/6/7） | `docs/course_notes/` |
 | MEC 兩層聚合程式（PR #9，已在 main） | `mec.py`、`scripts/mec_sim.py`、`tests/test_mec.py` |

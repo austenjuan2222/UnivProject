@@ -1,0 +1,43 @@
+{
+  "roads": [
+    [
+      "n1",
+      "data/processed_28d_n1_all471"
+    ],
+    [
+      "n3",
+      "data/processed_28d_n3_all"
+    ]
+  ],
+  "models": [
+    [
+      "n1",
+      "results/roads_1222/n1/models"
+    ],
+    [
+      "n3",
+      "results/roads_1222/n3/models"
+    ],
+    [
+      "joint",
+      "results/roads_1222/joint/models"
+    ]
+  ],
+  "out": "results/roads_1222/compare",
+  "folds": [
+    "main",
+    "w3",
+    "w4"
+  ],
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "batch_size": 64,
+  "ft_epochs": 2,
+  "ft_lr": 0.05,
+  "lookback": 12,
+  "calendar": "tod",
+  "workers": 4
+}

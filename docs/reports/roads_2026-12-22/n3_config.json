@@ -1,0 +1,47 @@
+{
+  "data_dir": "data/processed_28d_n3_all",
+  "out": "results/roads_1222/n3",
+  "folds": [
+    "main",
+    "w3",
+    "w4"
+  ],
+  "configs": [
+    "dp"
+  ],
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "rounds": 20,
+  "local_epochs": 1,
+  "batch_size": 64,
+  "lr": 0.2,
+  "sigma": 1.1,
+  "clip": 1.0,
+  "nodp_grad_clip": 1.0,
+  "hidden": 32,
+  "lookback": 12,
+  "calendar": "tod",
+  "workers": 5,
+  "models_from": null,
+  "n_vd": 465,
+  "folds_resolved": [
+    [
+      "main",
+      null,
+      null
+    ],
+    [
+      "w3",
+      "2024-03-18",
+      "2024-03-25"
+    ],
+    [
+      "w4",
+      "2024-03-25",
+      "2024-04-01"
+    ]
+  ]
+}
