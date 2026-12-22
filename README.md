@@ -246,6 +246,8 @@ scripts/forecast_live.py   即時預測（指令列）；scripts/forecast_web.py
 scripts/mec_sim.py        5G MEC 兩層聚合實驗；scripts/fiveg_budget.py 5G／LoRaWAN 通訊預算
 scripts/noniid_divergence.py  Non-IID／client divergence 與安全降級（斷線時用舊模型）
 scripts/quick_ablation.py  不經 Flower 的快速消融實驗（預測距離、個人化、成員推論攻擊、相鄰 VD、集中式／各自訓練對照）
+web-vercel/        線上預測網頁（Vercel）：即時預測、歷史回放、模型與隱私說明
+taiwan-cloud-run/  線上預測的資料端（Google Cloud Run）：定時抓高公局資料、算預測、存 Firestore；通行碼放環境變數 FORECAST_TOKEN，不進 Git
 scripts/           下載、前處理、合成資料、Flower 設定、實驗、畫圖、煙霧測試
 tests/             單元測試
 docs/superpowers/  設計文件與實作計畫
