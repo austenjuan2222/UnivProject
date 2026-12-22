@@ -218,30 +218,30 @@ GROUPS = {
 }
 
 
-def summarize(df: pd.DataFrame, seeds: list[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
+def summarize(df: pd.DataFrame, seeds: list[int], methods=METHODS, pair_list=PAIRS, groups=GROUPS) -> tuple[pd.DataFrame, pd.DataFrame]:
     """回傳（各組各方法對 naive、PAIRS 的配對差）；區間是 seed 平均後按天重抽 95%。"""
     rows, pairs, rng = [], [], np.random.default_rng(0)
     for fold, f in df.groupby("fold", sort=False):
         by = [f[f["seed"] == s].sort_values(["vdid", "time"]).reset_index(drop=True) for s in seeds]
         ref = by[0]
         assert all((b["y"].to_numpy() == ref["y"].to_numpy()).all() for b in by)
-        ae = {m: np.stack([b[f"e_{m}"].abs().to_numpy(float) for b in by]) for m in ["naive"] + METHODS}
+        ae = {m: np.stack([b[f"e_{m}"].abs().to_numpy(float) for b in by]) for m in ["naive"] + methods}
 
         def ci(diff, mask):
             g = pd.DataFrame({"d": diff[mask], "date": ref["date"][mask]}).groupby("date")["d"].agg(["sum", "count"])
             return day_bootstrap(g["sum"].to_numpy(), g["count"].to_numpy(), rng)
 
-        for gname, fn in GROUPS.items():
+        for gname, fn in groups.items():
             k = np.asarray(fn(ref))
             nv = ae["naive"][0][k].mean()
-            for m in METHODS:
+            for m in methods:
                 per = ae[m][:, k].mean(1)
                 lo, hi = ci((ae[m] - ae["naive"]).mean(0), k)
                 rows.append({"fold": fold, "group": gname, "share": k.mean(), "n": int(k.sum()),
                              "vds": ref["vdid"][k].nunique(), "days": ref["date"][k].nunique(), "method": m, "mae": per.mean(),
                              "naive": nv, "improve_pct": 100 * (1 - per.mean() / nv), "seeds_beat": int((per < nv).sum()),
                              "vs_naive": per.mean() - nv, "lo": lo, "hi": hi})
-            for m, r in PAIRS:
+            for m, r in pair_list:
                 per = (ae[m] - ae[r])[:, k].mean(1)
                 lo, hi = ci((ae[m] - ae[r]).mean(0), k)
                 pairs.append({"fold": fold, "group": gname, "pair": f"{m} − {r}", "diff": per.mean(), "lo": lo, "hi": hi,
@@ -249,15 +249,15 @@ def summarize(df: pd.DataFrame, seeds: list[int]) -> tuple[pd.DataFrame, pd.Data
     return pd.DataFrame(rows), pd.DataFrame(pairs)
 
 
-def markdown(s: pd.DataFrame, p: pd.DataFrame) -> str:
-    out = ["# 弱點改進第二輪", "", "MAE km/h；區間為按天重抽 95%；配對差負＝前者較好。", ""]
+def markdown(s: pd.DataFrame, p: pd.DataFrame, methods=METHODS, title="弱點改進第二輪") -> str:
+    out = [f"# {title}", "", "MAE km/h；區間為按天重抽 95%；配對差負＝前者較好。", ""]
     for fold in s["fold"].unique():
         t = s[s["fold"] == fold]
-        out += [f"## 切法 {fold}", "", "| 組別 | 樣本數 | VD 數 | 占比 | naive | " + " | ".join(METHODS) + " |", "|---" * (5 + len(METHODS)) + "|"]
+        out += [f"## 切法 {fold}", "", "| 組別 | 樣本數 | VD 數 | 占比 | naive | " + " | ".join(methods) + " |", "|---" * (5 + len(methods)) + "|"]
         for g, r in t.groupby("group", sort=False):
             v = r.set_index("method")["mae"]
             out.append(f"| {g} | {r['n'].iloc[0]:,} | {r['vds'].iloc[0]} | {r['share'].iloc[0]:.1%} | {r['naive'].iloc[0]:.3f} | "
-                       + " | ".join(f"{v[m]:.3f}" for m in METHODS) + " |")
+                       + " | ".join(f"{v[m]:.3f}" for m in methods) + " |")
         out += ["", "| 組別 | 配對 | 差 [95%] | 各 seed |", "|---|---|---|---|"]
         for r in p[p["fold"] == fold].itertuples():
             out.append(f"| {r.group} | {r.pair} | {r.diff:+.4f} [{r.lo:+.4f}, {r.hi:+.4f}] | {r.seeds} |")
