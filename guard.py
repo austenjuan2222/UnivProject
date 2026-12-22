@@ -824,9 +824,11 @@ class GuardedStrategy(Strategy):
                 a = m.content["arrays"]
                 m.content["arrays"] = ArrayRecord({k: a[k] for k in self._global})
         if hasattr(self.inner, "num_sampled_clients"):
-            # client-level DP 的雜訊是 σ·C／n，前提是等權平均。FedAvg 依筆數加權，敏感度是 C×最大權重：
-            # n 取「總筆數／最大筆數」（等權時就是採用人數）。被擋掉的回覆不在平均裡，也不能照原定人數算
-            w = [float(m.content["metrics"]["num-examples"]) for m in kept]
+            # client-level DP 的雜訊是 σ·C／n，加權平均的敏感度是 C×最大權重：n 取「總權重／最大權重」
+            # （等權時就是採用人數）。權重要和內層平均用同一欄，否則自報的筆數會改變雜訊量。
+            # 被擋掉的回覆不在平均裡，也不能照原定人數算
+            key = self.inner.strategy.weighted_by_key
+            w = [float(m.content["metrics"][key]) for m in kept]
             self.inner.num_sampled_clients = sum(w) / max(w)
         return self.inner.aggregate_train(server_round, kept)
 

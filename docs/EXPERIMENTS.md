@@ -516,6 +516,8 @@ p 與 95% CI 都由原始 summary.csv 算（`scripts/seed_stats.py` 的 `paired_
 
 **2026-12-14 再修正（Codex 第 14 輪）**：(1) FedAvg 依筆數加權，client-level DP 的敏感度是 C×最大權重，雜訊改用「總筆數／最大筆數」當人數（等權時就是採用人數）；(2) 簽章與閘道依參數名稱比對、DP 裁剪卻依位置，合法 VD 只重排參數鍵就能讓裁剪錯位或當掉，現在交給聚合前一律照全域模型的鍵順序重排。
 
+**2026-12-22 更正上一項的 (1)**：開 client-level DP 時，聚合早在 2026-11-24 就改成等權（`unit-weight`），雜訊人數卻照 `num-examples` 算，兩邊對不上：各台筆數不同時雜訊偏多，被入侵的 VD 也能虛報筆數（上限是該輪中位數的 10 倍）把雜訊放大。方向是雜訊過多，ε 沒有低估。現在兩邊用同一個權重欄位（`tests/test_malformed_update.py`）。受影響的是 2026-12-14 15:00 之後開 client-level DP 或伺服器裁剪的結果（`main32_dpw`、`main32_r15`、`stale_r15`）；這些資料每台 6402～6404 筆，全部採用時雜訊只多 0.02%（32 台）～0.03%（128 台），數字沒有重跑。
+
 **2026-11-27 補到 10 個 seed，並做多重比較校正**（`powershell -File scripts/rerun_main32.ps1 -Seeds 4,5,6,7,8,9,10 -OutRoot results
 ight27\main32_s4_10`，
 同一版程式；表由 `python scripts/paired_main32.py results/night26/main32 results/night27/main32_s4_10` 產生，seed 1～10 合併配對）。
