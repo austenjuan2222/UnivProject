@@ -419,7 +419,7 @@ class ClientDpCalibrationTest(unittest.TestCase):
             g.aggregate_train(1, [reply(0), reply(1), reply(2, np.nan), reply(3, np.nan)])  # 兩份被閘道擋掉
         self.assertEqual(seen, [2])
 
-    def _dp_guard(self, n_vd):
+    def _dp_guard(self, n_vd, weighted_by_key="num-examples"):
         from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
 
         class Inner(FedAvg):
@@ -427,17 +427,20 @@ class ClientDpCalibrationTest(unittest.TestCase):
                 return []
 
         self.keys = {p: bytes([p + 1]) * 32 for p in range(n_vd)}
-        dp = DifferentialPrivacyServerSideFixedClipping(Inner(), noise_multiplier=1.0, clipping_norm=1.0,
-                                                        num_sampled_clients=n_vd)
+        dp = DifferentialPrivacyServerSideFixedClipping(Inner(weighted_by_key=weighted_by_key), noise_multiplier=1.0,
+                                                        clipping_norm=1.0, num_sampled_clients=n_vd)
         g = GuardedStrategy(dp, None, self.keys)
         g.configure_train(1, ArrayRecord({"a": Array(np.zeros(2, np.float32)), "b": Array(np.zeros(3, np.float32))}),
                           ConfigRecord(), None)
         return g
 
-    def _reply(self, pid, n=10, order=("a", "b"), v=0.1):
+    def _reply(self, pid, n=10, order=("a", "b"), v=0.1, drop=()):
         vals = {"a": np.full(2, v, np.float32), "b": np.full(3, v, np.float32)}
         c = RecordDict({"arrays": ArrayRecord({k: Array(vals[k]) for k in order}),
-                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n, "round": 1})})
+                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n,
+                                                 "unit-weight": 1, "round": 1})})
+        for k in drop:
+            del c["metrics"][k]
         attach_update_tag(c, self.keys[pid], 1, pid)
         return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
 
@@ -467,6 +470,25 @@ class ClientDpCalibrationTest(unittest.TestCase):
                                side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
             g.aggregate_train(1, [self._reply(0, n=10), self._reply(1, n=90)])
         self.assertAlmostEqual(seen[0], 100 / 90)
+
+    def test_equal_weight_average_ignores_self_reported_example_count(self):
+        # client-level DP 實際用 unit-weight 等權平均：雜訊只看採用人數，謊報筆數不能把雜訊放大
+        from unittest import mock
+        from flwr.serverapp.strategy import dp_fixed_clipping
+        g, seen = self._dp_guard(3, "unit-weight"), []
+        real = dp_fixed_clipping.compute_stdv
+        with mock.patch.object(dp_fixed_clipping, "compute_stdv",
+                               side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
+            g.aggregate_train(1, [self._reply(0, n=10), self._reply(1, n=12), self._reply(2, n=15)])
+        self.assertEqual(seen, [3])
+
+    def test_replies_missing_the_weight_key_do_not_abort_round(self):
+        g, stats = self._dp_guard(3, "unit-weight"), {}
+        g.on_round = lambda r, st: stats.update(st)
+        drop = ("unit-weight",)
+        arrays, _ = g.aggregate_train(1, [self._reply(0, drop=drop), self._reply(1, drop=drop), self._reply(2)])
+        self.assertIsNotNone(arrays)
+        self.assertEqual(stats["n_rejected"], 2)
 
 
 if __name__ == "__main__":

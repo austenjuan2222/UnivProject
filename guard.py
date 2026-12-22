@@ -704,6 +704,9 @@ class GuardedStrategy(Strategy):
             stats["n_rejected"] += sum(d is None for d in deltas.values())
             kept = [m for m in kept if deltas[id(m)] is not None]
         before = len(kept)
+        # 內層平均用的權重欄位一定要有：過半回覆都漏掉時，多數決會留下它們，加權時整輪當掉
+        key = getattr(getattr(self.inner, "strategy", self.inner), "weighted_by_key", "num-examples")
+        kept = [m for m in kept if key in m.content["metrics"]]
         kept, self._metric_keys["train"] = _majority_metric_keys(kept, self._metric_keys.get("train"))
         stats["n_rejected"] += before - len(kept)
         if len(kept) >= 3:
@@ -824,9 +827,10 @@ class GuardedStrategy(Strategy):
                 a = m.content["arrays"]
                 m.content["arrays"] = ArrayRecord({k: a[k] for k in self._global})
         if hasattr(self.inner, "num_sampled_clients"):
-            # client-level DP 的雜訊是 σ·C／n，前提是等權平均。FedAvg 依筆數加權，敏感度是 C×最大權重：
-            # n 取「總筆數／最大筆數」（等權時就是採用人數）。被擋掉的回覆不在平均裡，也不能照原定人數算
-            w = [float(m.content["metrics"]["num-examples"]) for m in kept]
+            # client-level DP 的雜訊是 σ·C／n，加權平均的敏感度是 C×最大權重：n 取「總權重／最大權重」
+            # （等權時就是採用人數）。權重要和內層平均用同一欄，否則自報的筆數會改變雜訊量。
+            # 被擋掉的回覆不在平均裡，也不能照原定人數算
+            w = [float(m.content["metrics"][key]) for m in kept]
             self.inner.num_sampled_clients = sum(w) / max(w)
         return self.inner.aggregate_train(server_round, kept)
 

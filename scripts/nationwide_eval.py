@@ -103,7 +103,7 @@ def split_with_times(df: pd.DataFrame, fold: tuple, lookback: int, calendar: str
     assert d["split_index"] == split
     seg = x[split:]
     n = len(seg) - lookback
-    if n > 0:
+    if n > 0 and np.isfinite(d["mean"]):   # 訓練段全缺時 split_series 不產生測試視窗，呼叫端會略過這台
         idx = np.arange(lookback)[None, :] + np.arange(n)[:, None]
         ok = ~np.isnan(seg[idx]).any(axis=1) & ~np.isnan(seg[lookback:])
         d["t_test"] = t[split + lookback:].to_numpy()[ok]

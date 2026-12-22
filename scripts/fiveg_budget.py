@@ -58,6 +58,14 @@ def lora_round(up_bytes: int, down_bytes: int, sf: int, n_vd: int = 32) -> dict:
     return {"upload_s": up, "download_s": down, "total_s": up + down}
 
 
+def data_vs_model(days: float = 22.4, rounds: int = 20) -> dict:
+    """訓練一次，一台 VD 上傳多少 bytes：直接交 5 分鐘車速，對照聯邦學習交模型更新（系展評審問「為什麼不用 4G」的延伸）。
+    22.4 天＝28 天的前 80%（主實驗的訓練段）。車速一筆用 1 B（整數 km/h）或 4 B（float32），都不含時間戳與標頭。"""
+    n = round(days * 288)
+    return {"原始車速，1 B／筆": n, "原始車速，float32": 4 * n,
+            "模型更新，4 位元": rounds * UPLOAD["4 位元"], "模型更新，32 位元": rounds * UPLOAD["32 位元"]}
+
+
 def fmt(s: float) -> str:
     if s < 1:
         return f"{s * 1000:.1f} ms"
@@ -89,6 +97,11 @@ def main() -> int:
     for mode in ("size:16", "size:8"):
         b = backhaul(n_vd, assign_mec(vds, mode), N_PARAMS)
         print(f"- 每 {mode[5:]} 台一台 MEC：{b['flat_uploads']} 份 → {b['mec_uploads']} 份（少 {b['reduction']:.0%}）")
+
+    print("\n## 訓練一次，每台 VD 上傳多少（28 天資料、20 輪）\n")
+    for k, v in data_vs_model().items():
+        print(f"- {k}：{v / 1000:.1f} KB")
+    print("5 分鐘車速本來就很小，聯邦學習在這份資料上**不會**省流量；它的理由是資料不集中，不是頻寬。")
 
     print("\n## 預測推播的時間預算（V2N 推給車輛或可變標誌）\n")
     print(f"推播訊息 {PREDICTION_PUSH} B（32 處 × 3 個時距＋簽章，假設格式）。")

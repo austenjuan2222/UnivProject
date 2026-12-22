@@ -41,7 +41,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from data import load_manifest, read_vd_csv  # noqa: E402
-from edge_numpy import per_sample_grads, predict, sampling  # noqa: E402
+from edge_numpy import grad_sum, predict, sampling  # noqa: E402
 from mec import vd_direction, vd_km  # noqa: E402
 from nationwide_eval import (BANDS, JAM_KMH, day_bootstrap, parse_fold, region, split_with_times,  # noqa: E402
                              time_band, train_fedavg)
@@ -102,19 +102,17 @@ def load_fold(data_dir: Path, fold: tuple, lookback: int, calendar: str) -> list
 
 
 def local_finetune(p: dict, X: np.ndarray, y: np.ndarray, epochs: int, batch_size: int, lr: float,
-                   rng: np.random.Generator) -> dict:
+                   rng: np.random.Generator, loss: str = "mse") -> dict:
     """本地微調（不加雜訊、整批梯度範數裁到 1.0 防發散）；結果只留在這台 VD。"""
     q, n_steps, expected = sampling(len(y), batch_size)
-    for _ in range(epochs):
-        for _ in range(n_steps):
-            m = rng.random(len(y)) < q
-            if not m.any():
-                continue
-            gs = per_sample_grads(p, X[m], y[m])
-            g = {k: v.sum(0) / expected for k, v in gs.items()}
-            norm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in g.values())))
-            f = min(1.0, 1.0 / (norm + 1e-6))
-            p = {k: (p[k] - lr * f * g[k]).astype(np.float32) for k in p}
+    for _ in range(epochs * n_steps):
+        m = rng.random(len(y)) < q
+        if not m.any():
+            continue
+        g = {k: v / expected for k, v in grad_sum(p, X[m], y[m], loss=loss).items()}
+        norm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in g.values())))
+        f = min(1.0, 1.0 / (norm + 1e-6))
+        p = {k: (p[k] - lr * f * g[k]).astype(np.float32) for k in p}
     return p
 
 

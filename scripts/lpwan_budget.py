@@ -3,6 +3,7 @@
 
 用 Semtech LoRa 空中時間公式（AN1200.13），BW 125 kHz、CR 4/5、前導 8 個符號、顯式標頭、有 CRC；
 每包 LoRaWAN 標頭 13 bytes。工作週期 1%（EU868 規定；台灣 AS923 改用每包 400 ms 停留時間限制）。
+這是只算空中時間的理想估計；碰撞、成串掉包與台灣規則的模擬見 lpwan_multicast_sim.py（第 76 項）。
 
   python scripts/lpwan_budget.py
 """

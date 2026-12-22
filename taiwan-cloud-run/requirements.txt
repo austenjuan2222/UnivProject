@@ -1,0 +1,5 @@
+Flask>=3.1,<4
+gunicorn>=23,<27
+google-cloud-firestore>=2,<3
+numpy>=2,<3
+pandas>=2.2,<4

@@ -175,13 +175,14 @@ q 取自 Opacus `DPDataLoader.sample_rate`（Poisson 取樣的真實機率 = 1/�
 - 全部防禦一起開，同時 3 台被入侵、10% 竄改、10% 斷線：2.291，比全部防禦沒攻擊多 +0.020（顯著），仍贏 naive 5.7%，每台每輪只上傳 0.79 KB。
 - 驗證集過濾（ValidationFilter）擋固定攻擊大多有效；攻擊者會躲（只偶爾出手）時擋下的比例掉到約一半，
   模型多 0.016（p = 0.028，顯著）。細節見附錄第 66～67 項。
-- 安全聚合（X25519 成對遮罩加 Shamir 復原）、上傳量化、int8 邊緣推論都有實作與測試（int8 推論誤差多 0.011，p = 0.026，小但顯著；模型從 6.3 KB 降到 2.1 KB）；int8 也能輸出純整數 C 檔，但這台電腦沒有 C 編譯器，「編譯後逐位元相同」的測試還沒實際跑過。
+- 安全聚合（X25519 成對遮罩加 Shamir 復原）、上傳量化、int8 邊緣推論都有實作與測試（int8 推論誤差多 0.011，p = 0.026，小但顯著；模型從 6.3 KB 降到 2.1 KB）；int8 也能輸出純整數 C 檔，編成 Cortex-M0／M3 韌體在 QEMU 上和 Python 版逐位元相同（2026-12-22，`docs/expo_questions.md`；還沒上真的板子）。
 
 **5G MEC 與行動通訊**（2026-12-21，32 台真實資料、numpy DP-SGD、20 輪 × 3 seed；細節見 EXPERIMENTS.md 最後兩節）
 - 兩層聚合（VD → MEC → 雲端，`mec.py`）：沒有攻擊時 2.183，和單層 FedAvg 2.185 一樣；回程流量少 94%（2 台 MEC）。
   MEC 層做 Multi-Krum、MEC → 雲端做安全聚合，兩者可以同時用。
 - 6 台入侵分散在兩台 MEC：單層 Multi-Krum（f=3）壞掉，兩層 2.172；被入侵的 VD 若集中在同一個轄區超過上限就擋不住。
 - 5G eMBB 每輪通訊約 25 ms；LoRa SF7 約 73 分鐘、SF12 約 40 小時（`scripts/fiveg_budget.py`）。
+- LoRa 群播模擬（非實測）：「32 台約 13 分鐘」加上較差條件後約 20 分鐘，且只適用歐洲 SF12；台灣 SF9／SF10 與上傳見 `docs/lora_simulation.md`。
 - 基地台斷線時沿用舊模型：斷 10 輪只多 0.014，退回 naive 多 0.244（`scripts/noniid_divergence.py`）。
 
 **資料**
@@ -246,6 +247,8 @@ scripts/forecast_live.py   即時預測（指令列）；scripts/forecast_web.py
 scripts/mec_sim.py        5G MEC 兩層聚合實驗；scripts/fiveg_budget.py 5G／LoRaWAN 通訊預算
 scripts/noniid_divergence.py  Non-IID／client divergence 與安全降級（斷線時用舊模型）
 scripts/quick_ablation.py  不經 Flower 的快速消融實驗（預測距離、個人化、成員推論攻擊、相鄰 VD、集中式／各自訓練對照）
+web-vercel/        線上預測網頁（Vercel）：即時預測、歷史回放、模型與隱私說明
+taiwan-cloud-run/  線上預測的資料端（Google Cloud Run）：定時抓高公局資料、算預測、存 Firestore；通行碼放環境變數 FORECAST_TOKEN，不進 Git
 scripts/           下載、前處理、合成資料、Flower 設定、實驗、畫圖、煙霧測試
 tests/             單元測試
 docs/superpowers/  設計文件與實作計畫

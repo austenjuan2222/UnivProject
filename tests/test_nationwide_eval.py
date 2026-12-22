@@ -55,6 +55,14 @@ def test_bands_and_regions():
     assert parse_fold("w2:2024-03-11:2024-03-18") == ("w2", "2024-03-11", "2024-03-18")
 
 
+def test_vd_with_empty_training_segment_yields_no_test_windows():
+    df = _frame(days=10)
+    df.loc[: 8 * 288, "speed"] = np.nan          # 前 80% 全缺（2 月某台 VD 的實況），測試段有資料
+    with np.errstate(all="ignore"), pytest.warns(RuntimeWarning):
+        d = split_with_times(df, parse_fold("main"), 12, "tod")
+    assert len(d["y_test"]) == len(d["t_test"]) == 0
+
+
 def test_road_name_from_vdids():
     assert road_name(["VD-N1-N-0.590-M-RS"]) == "國道 1 號"
     assert road_name(["VD-N3-S-15.700-M-LOOP", "VD-N1-N-10.060-M-RS"]) == "國道 1、3 號"
