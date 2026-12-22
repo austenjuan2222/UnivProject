@@ -12,5 +12,13 @@
 | MEC 兩層聚合實驗結果（12 組） | `docs/reports/mec_2026-12-21/` |
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
 | 誤差來源與改進（原 claude/weak-spot-fix） | `docs/weak_spot_fix.md`、`docs/reports/weak_spot_2026-12-21/`、`scripts/weak_spot_fix.py` |
+| MEC 兩層聚合程式（PR #9，已在 main） | `mec.py`、`scripts/mec_sim.py`、`tests/test_mec.py` |
+| 安全講義缺口：記錄層、事件紀錄、資安 Demo（PR #8，已在 main） | `secure_record.py`、`security_events.py`、`scripts/security_demo.py`、`docs/security_lecture_gaps.md` |
 
 `claude/nationwide-eval` 和 `claude/weak-spot-fix` 已併進這個分支，原分支保留不動。
+
+沒併進這個分支的：
+- 預測網頁歷史回放、模型說明、離線自動切回放：`claude/predict-web-polish`（PR #7，draft，未部署、未合併，等 Austen 決定）。
+- 課程講義文字（TronClass 抄錄）：留在 Claude Duet 的專案資料夾，因為 repo 公開、那是老師的教材；桌機可直接登入 TronClass 看原檔。
+
+之後在 Claude Duet 做的 UnivProject 成果都會推到這個分支並更新這份索引。
