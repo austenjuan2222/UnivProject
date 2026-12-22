@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""全線多時段評估：國道 1 號全線（南北向）× 路段 × 時段（晨峰／昏峰／離峰／夜間）× 平日／假日。
+"""全線多時段評估：單一國道全線（南北向，國道 1 號、3 號等）× 路段 × 時段（晨峰／昏峰／離峰／夜間）× 平日／假日。
 
 和主實驗同一個模型與評估方式：殘差 MLP（12 筆車速＋時段 sin/cos → 下一個 5 分鐘車速）、
 每台 VD 一個 client、FedAvg 20 輪、record-level DP-SGD（σ=1.1、C=1.0）或無 DP 對照、
@@ -20,12 +20,14 @@ VD 端訓練用 edge_numpy（和 Opacus 同一個 DP-SGD 演算法，只靠 nump
 
 範例：
   python scripts/nationwide_eval.py --data-dir data/processed_28d_256 --out results/nationwide
+  python scripts/nationwide_eval.py --data-dir data/n3 --out results/n1_to_n3 --models-from results/n1/models   # 換路測試
   python scripts/nationwide_eval.py --data-dir data/processed_28d_256 --folds main --configs dp --seeds 1 --rounds 5   # 快速試跑
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from multiprocessing import Pool
@@ -193,7 +195,14 @@ def _job(args):
         _CACHE[key] = load_fold(Path(data_dir), fold, a.lookback, a.calendar)
     clients = _CACHE[key]
     t0 = time.time()
-    g = train_fedavg(clients, a, cfg == "dp", seed)
+    name = f"{fold[0]}_{cfg}_s{seed}.npz"
+    if a.models_from:   # 換路測試：沿用別條路訓練好的模型，這條路不訓練（標準化仍用這條路自己的訓練段）
+        with np.load(Path(a.models_from) / name) as z:
+            g = {k: z[k] for k in KEYS}
+    else:
+        g = train_fedavg(clients, a, cfg == "dp", seed)
+        (Path(a.out) / "models").mkdir(parents=True, exist_ok=True)
+        np.savez(Path(a.out) / "models" / name, **g)
     df = errors_frame(g, clients)
     df["fold"], df["config"], df["seed"] = fold[0], cfg, seed
     print(f"{fold[0]:5s} {cfg:5s} seed={seed}  VD={len(clients)}  MAE={df['err'].mean():.3f}  "
@@ -266,8 +275,14 @@ def per_vd(all_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def road_name(vdids) -> str:
+    """VDID（VD-N3-S-…）→「國道 3 號」；多條國道用頓號相連。"""
+    nums = sorted({int(m.group(1)) for v in vdids if (m := re.match(r"VD-N(\d+)", v))})
+    return "國道 " + "、".join(map(str, nums)) + " 號"
+
+
 def markdown(summary: pd.DataFrame, vd: pd.DataFrame, a) -> str:
-    lines = [f"# 國道 1 號全線分路段、分時段評估（{a.n_vd} 台 VD、{a.rounds} 輪 FedAvg、seeds {a.seeds}）", "",
+    lines = [f"# {road_name(vd['vdid'])}全線分路段、分時段評估（{a.n_vd} 台 VD、{a.rounds} 輪 FedAvg、seeds {a.seeds}）", "",
              "MAE 單位 km/h；改善＝比 naive（下一筆＝最後一筆）少幾 %；區間＝模型−naive 按天重抽的 95% 區間（3 seed 平均預測）。", ""]
     for (fold, cfg), s in summary.groupby(["fold", "config"], sort=False):
         lines += [f"## 切法 {fold}、{'DP σ=' + str(a.sigma) if cfg == 'dp' else '無 DP'}", "",
@@ -306,6 +321,7 @@ def main(argv=None):
     p.add_argument("--lookback", type=int, default=12)
     p.add_argument("--calendar", default="tod")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--models-from", help="另一次執行的 <out>/models；給了就不訓練，直接拿那些模型測這份資料")
     a = p.parse_args(argv)
     data_dir = Path(a.data_dir).resolve()
     a.n_vd = len(load_manifest(data_dir)["clients"])

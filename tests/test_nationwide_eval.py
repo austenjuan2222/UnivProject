@@ -1,4 +1,5 @@
 """全線多時段評估（scripts/nationwide_eval.py）：切法與時間對齊要和 data.split_series 一致。"""
+import json
 import sys
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from nationwide_eval import parse_fold, region, split_with_times, time_band  # noqa: E402
+from nationwide_eval import main, parse_fold, region, road_name, split_with_times, time_band  # noqa: E402
 
 from data import calendar_features, split_series  # noqa: E402
 
@@ -52,3 +53,41 @@ def test_bands_and_regions():
     assert [region(k) for k in (0, 99.9, 100, 249.9, 250, 372.9)] == ["北段", "北段", "中段", "中段", "南段", "南段"]
     assert parse_fold("w4") == ("w4", "2024-03-25", "2024-04-01")
     assert parse_fold("w2:2024-03-11:2024-03-18") == ("w2", "2024-03-11", "2024-03-18")
+
+
+def test_road_name_from_vdids():
+    assert road_name(["VD-N1-N-0.590-M-RS"]) == "國道 1 號"
+    assert road_name(["VD-N3-S-15.700-M-LOOP", "VD-N1-N-10.060-M-RS"]) == "國道 1、3 號"
+
+
+def _write_road(d, road, seed):
+    d.mkdir()
+    clients = []
+    for i, name in enumerate([f"VD-{road}-N-10.000-M-RS", f"VD-{road}-S-20.000-M-RS"]):
+        df = _frame(days=8, seed=seed + i)
+        df.assign(volume=1.0, occupancy=1.0).to_csv(d / f"{name}.csv", index=False)
+        clients.append({"partition": i, "vdid": name, "file": f"{name}.csv", "valid_ratio": 1.0})
+    (d / "manifest.json").write_text(json.dumps({"clients": clients}), encoding="utf-8")
+
+
+def test_models_from_reuses_trained_model_without_training(tmp_path, monkeypatch):
+    import nationwide_eval as ne
+
+    class InlinePool:   # 同一個行程內跑，monkeypatch 才有效
+        def __init__(self, n): pass
+        def __enter__(self): return self
+        def __exit__(self, *e): pass
+        def map(self, f, jobs, chunksize=1): return [f(j) for j in jobs]
+
+    monkeypatch.setattr(ne, "Pool", InlinePool)
+    _write_road(tmp_path / "n1", "N1", 0)
+    _write_road(tmp_path / "n3", "N3", 5)
+    base = ["--folds", "main", "--configs", "dp", "--seeds", "1", "--rounds", "1"]
+    main(["--data-dir", str(tmp_path / "n1"), "--out", str(tmp_path / "a"), *base])
+    monkeypatch.setattr(ne, "train_fedavg", lambda *a: pytest.fail("換路測試不該訓練"))
+    models = ["--models-from", str(tmp_path / "a" / "models")]
+    main(["--data-dir", str(tmp_path / "n1"), "--out", str(tmp_path / "b"), *base, *models])
+    main(["--data-dir", str(tmp_path / "n3"), "--out", str(tmp_path / "c"), *base, *models])
+    a, b, c = (pd.read_csv(tmp_path / k / "per_vd.csv") for k in "abc")
+    pd.testing.assert_frame_equal(a, b)          # 存檔再讀回，結果相同
+    assert c["vdid"].str.contains("N3").all() and np.isfinite(c["mae"]).all()
