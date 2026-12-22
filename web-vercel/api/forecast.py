@@ -1,10 +1,12 @@
 """Vercel 函式：GET /api/forecast → 32 台 VD 的即時預測（JSON）。
 
-先試桌機：讀 GitHub 上的 tunnel.json 取得桌機 Cloudflare 通道網址，轉抓桌機的 /api/forecast
+先試 Google Cloud Run（環境變數 FORECAST_URL、FORECAST_TOKEN；台灣機房直接抓高公局，桌機可關機）。
+沒設定或連不到時試桌機：讀 GitHub 上的 tunnel.json 取得桌機 Cloudflare 通道網址，轉抓桌機的 /api/forecast
 （桌機直接抓高公局，不用 TDX 金鑰）。桌機通道沒開時，有設 Redis 就改用雲端版（collect.py 從 TDX 收的資料）。
 CDN 快取 60 秒。
 """
 import json
+import os
 import re
 import sys
 import traceback
@@ -19,8 +21,9 @@ import store  # noqa: E402
 
 TUNNEL_JSON = "https://raw.githubusercontent.com/austenjuan2222/UnivProject/claude/project-thread-flkrik/web-vercel/tunnel.json"
 ALLOWED = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+CLOUD_RUN = re.compile(r"https://[a-z0-9.-]+\.run\.app")  # token 只送到 Cloud Run
 MAX_BYTES = 4 * 2**20
-OFFLINE = {"error": "桌機資料來源離線，請稍後再試"}
+OFFLINE = {"error": "即時資料來源離線，請稍後再試"}
 READ_MIN = 75  # 12 個 5 分鐘＋目前還沒滿的那一桶＋緩衝
 NEED_MIN = 65  # 大約收集這麼久才湊得出 12 個完整的 5 分鐘
 
@@ -28,10 +31,21 @@ MODEL, CFG, STATS, BUNDLE = fc.load_bundle(HERE / "_lib" / "model_bundle.json")
 VDS = sorted(STATS)
 
 
-def fetch(url: str, timeout: float) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "univproject-forecast-relay"})
+def fetch(url: str, timeout: float, headers: dict | None = None) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "univproject-forecast-relay", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:  # 非 2xx 會丟 HTTPError
         return r.read(MAX_BYTES + 1)
+
+
+def cloud_run(env, fetch=fetch) -> bytes:
+    base = env["FORECAST_URL"].strip().rstrip("/")
+    if not CLOUD_RUN.fullmatch(base):
+        raise ValueError("FORECAST_URL 不是 https://*.run.app")
+    body = fetch(base + "/api/forecast", 15.0, {"Authorization": f"Bearer {env['FORECAST_TOKEN'].strip()}"})
+    data = json.loads(body) if len(body) <= MAX_BYTES else None
+    if not isinstance(data, dict) or "vds" not in data:
+        raise ValueError("Cloud Run 回傳的不是預測 JSON")
+    return body
 
 
 def tunnel_url(raw: bytes) -> str:
@@ -61,9 +75,14 @@ def cloud(cfg, now=None, load=store.load) -> dict:
     return r
 
 
-def respond(cfg, relay=relay, cloud=cloud) -> tuple[bytes, str]:
-    """桌機通道優先；不通時有 Redis 就用雲端版。回傳（內容, Cache-Control）。"""
+def respond(cfg, relay=relay, cloud=cloud, cloud_run=cloud_run, env=os.environ) -> tuple[bytes, str]:
+    """Cloud Run → 桌機通道 → 有 Redis 就用雲端版。回傳（內容, Cache-Control）。"""
     ok = "public, s-maxage=60, stale-while-revalidate=120"
+    if env.get("FORECAST_URL"):
+        try:
+            return cloud_run(env), ok
+        except Exception as e:  # noqa: BLE001 - 只印類別：標頭格式錯誤的訊息會帶出 token
+            print(f"Cloud Run 失敗：{type(e).__name__} {getattr(e, 'code', '')}", file=sys.stderr)
     try:
         return relay(), ok
     except Exception:  # noqa: BLE001 - 桌機關機或通道沒開是常態，不印 traceback

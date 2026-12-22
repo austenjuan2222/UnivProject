@@ -66,5 +66,43 @@ class RespondOrderTest(unittest.TestCase):
         self.assertEqual(cache, "no-store")
 
 
+class CloudRunTest(unittest.TestCase):
+    """設了 FORECAST_URL／FORECAST_TOKEN 就先用 Google Cloud Run（24 小時收高公局資料）。"""
+    ENV = {"FORECAST_URL": "https://vd-abc-de.a.run.app/", "FORECAST_TOKEN": " t0k "}
+
+    def test_sends_token_and_relays_verbatim(self):
+        body, seen = b'{"vds": [1]}', []
+
+        def fetch(url, timeout, headers):
+            seen.append((url, headers))
+            return body
+        self.assertEqual(cloud.cloud_run(self.ENV, fetch), body)
+        self.assertEqual(seen, [("https://vd-abc-de.a.run.app/api/forecast", {"Authorization": "Bearer t0k"})])
+
+    def test_token_only_goes_to_cloud_run_https(self):
+        for bad in ["http://a.run.app", "https://evil.com", "https://a.run.app.evil.com", "https://evil.com/a.run.app"]:
+            with self.assertRaises(ValueError, msg=bad):
+                cloud.cloud_run({**self.ENV, "FORECAST_URL": bad}, lambda *a: self.fail("不該連線"))
+
+    def test_rejects_reply_without_forecast(self):
+        for bad in [b"<html>502</html>", b'{"error": "x"}', b"[]"]:
+            with self.assertRaises(ValueError, msg=bad):
+                cloud.cloud_run(self.ENV, lambda *a: bad)
+
+    def test_cloud_run_before_tunnel(self):
+        data, cache = cloud.respond(None, env=self.ENV, cloud_run=lambda env: b'{"vds": []}',
+                                    relay=lambda: self.fail("不該連桌機"))
+        self.assertEqual(data, b'{"vds": []}')
+        self.assertIn("s-maxage", cache)
+
+    def test_falls_back_to_tunnel_when_cloud_run_fails_or_is_not_set(self):
+        def dead(env):
+            raise OSError("503")
+        data, _ = cloud.respond(None, env=self.ENV, cloud_run=dead, relay=lambda: b'{"vds": [2]}')
+        self.assertEqual(data, b'{"vds": [2]}')
+        data, _ = cloud.respond(None, env={}, cloud_run=lambda env: self.fail("沒設定"), relay=lambda: b'{"vds": [3]}')
+        self.assertEqual(data, b'{"vds": [3]}')
+
+
 if __name__ == "__main__":
     unittest.main()
