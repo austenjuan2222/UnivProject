@@ -177,6 +177,13 @@ q 取自 Opacus `DPDataLoader.sample_rate`（Poisson 取樣的真實機率 = 1/�
   模型多 0.016（p = 0.028，顯著）。細節見附錄第 66～67 項。
 - 安全聚合（X25519 成對遮罩加 Shamir 復原）、上傳量化、int8 邊緣推論都有實作與測試（int8 推論誤差多 0.011，p = 0.026，小但顯著；模型從 6.3 KB 降到 2.1 KB）；int8 也能輸出純整數 C 檔，但這台電腦沒有 C 編譯器，「編譯後逐位元相同」的測試還沒實際跑過。
 
+**5G MEC 與行動通訊**（2026-12-21，32 台真實資料、numpy DP-SGD、20 輪 × 3 seed；細節見 EXPERIMENTS.md 最後兩節）
+- 兩層聚合（VD → MEC → 雲端，`mec.py`）：沒有攻擊時 2.183，和單層 FedAvg 2.185 一樣；回程流量少 94%（2 台 MEC）。
+  MEC 層做 Multi-Krum、MEC → 雲端做安全聚合，兩者可以同時用。
+- 6 台入侵分散在兩台 MEC：單層 Multi-Krum（f=3）壞掉，兩層 2.172；被入侵的 VD 若集中在同一個轄區超過上限就擋不住。
+- 5G eMBB 每輪通訊約 25 ms；LoRa SF7 約 73 分鐘、SF12 約 40 小時（`scripts/fiveg_budget.py`）。
+- 基地台斷線時沿用舊模型：斷 10 輪只多 0.014，退回 naive 多 0.244（`scripts/noniid_divergence.py`）。
+
 **資料**
 - 春節期間的資料有用：拿掉後 DP 變差 0.026（p = 0.022）。
 - 內插只占 0.10% 的點，完全不內插在相同測試視窗上只差 0.002。
@@ -231,8 +238,13 @@ security.py        HMAC 更新驗證、Ed25519 模型簽章、攻擊與斷線模
 guard.py           伺服器端安全閘道（驗簽、剔除斷線 VD、模擬中間人、安全聚合加總）
 secagg.py          安全聚合：X25519 成對遮罩
 compress.py        上傳壓縮：更新量隨機捨入量化
+mec.py             5G MEC 兩層聚合：VD 分組、MEC 層 Multi-Krum、MEC → 雲端安全聚合、回程流量
+secure_record.py   上傳加密：HKDF 導出金鑰、分段 ChaCha20-Poly1305、序號擋重送
+security_events.py 資安事件紀錄：連續失敗鎖定、異常流量
 results_log.py     指標彙整與 CSV/JSON 輸出
 scripts/forecast_live.py   即時預測（指令列）；scripts/forecast_web.py 預測網頁
+scripts/mec_sim.py        5G MEC 兩層聚合實驗；scripts/fiveg_budget.py 5G／LoRaWAN 通訊預算
+scripts/noniid_divergence.py  Non-IID／client divergence 與安全降級（斷線時用舊模型）
 scripts/quick_ablation.py  不經 Flower 的快速消融實驗（預測距離、個人化、成員推論攻擊、相鄰 VD、集中式／各自訓練對照）
 scripts/           下載、前處理、合成資料、Flower 設定、實驗、畫圖、煙霧測試
 tests/             單元測試

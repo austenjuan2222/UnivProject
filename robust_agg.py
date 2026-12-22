@@ -11,6 +11,9 @@ f 是「假設最多幾台 VD 被入侵」，要在部署前決定（講義：�
 """
 from __future__ import annotations
 
+import math
+
+from flwr.serverapp.strategy import DifferentialPrivacyServerSideAdaptiveClipping
 from flwr.serverapp.strategy import Bulyan, FedAvg, FedMedian, FedTrimmedAvg, Krum, MultiKrum
 
 
@@ -77,3 +80,20 @@ def make_strategy(name: str, f: int, n: int, kwargs: dict, multikrum_m: int = 0)
     if name == "multikrum":
         s._m = multikrum_m
     return s
+
+
+class AdaptiveClipping(DifferentialPrivacyServerSideAdaptiveClipping):
+    """修正 Flower 1.26.1 伺服器端自適應裁剪的兩個問題（見 tests/test_adaptive_clip.py）：
+    1. 它計數的是「被裁剪」的比例，卻用 Andrew et al. 2021「未裁剪比例」的符號：被裁越多 C 反而越小，不會收斂。
+    2. 先更新 C 才加噪：各更新是用舊 C 裁的，雜訊卻按新 C（C 縮小時雜訊不足、ε 低估）。"""
+
+    def _geometric_update(self, clipped_fraction: float) -> None:
+        self._clip_used = self.clipping_norm
+        self.clipping_norm *= math.exp(self.clip_norm_lr * (clipped_fraction - self.target_clipped_quantile))
+
+    def _add_noise_to_aggregated_arrays(self, aggregated_arrays):
+        new, self.clipping_norm = self.clipping_norm, getattr(self, "_clip_used", self.clipping_norm)
+        try:
+            return super()._add_noise_to_aggregated_arrays(aggregated_arrays)
+        finally:
+            self.clipping_norm = new

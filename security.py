@@ -344,6 +344,25 @@ def verify_update(key, arrays: dict, rnd: int, pid: int, tag: str, meta=None, ru
     return hmac.compare_digest(sign_update(key, arrays, rnd, pid, meta, run).encode(), str(tag).encode())
 
 
+def round_challenge() -> str:
+    """伺服器每輪產生的 128 位元亂數挑戰（對應 Lecture 7 UMTS AKA 的 RAND），隨簽章後的全域模型下發。"""
+    return secrets.token_hex(16)
+
+
+def round_mac_key(long_key: bytes, rand: str, rnd: int, pid: int, run: int = 0) -> bytes:
+    """由長期金鑰導出這一輪、這台 VD 專用的 HMAC 工作金鑰（對應 GSM 的 Ki＋RAND → Kc、UMTS 的 K → IK）。
+
+    長期金鑰只拿來導出，不直接簽任何上傳：某一輪的工作金鑰外洩只影響那一輪；RAND 每輪不可預測，
+    就算執行編號重複，舊的標籤也對不上新挑戰。尚未接到 client_app／guard（需要 Flower 才能測整合）。"""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    if not isinstance(rand, str) or len(rand) != 32:
+        raise ValueError("RAND 必須是 32 個十六進位字元（128 位元）")
+    salt = bytes.fromhex(rand)  # 非十六進位字元會在這裡拋 ValueError
+    info = f"vd-mac|{int(run)}|{int(rnd)}|{int(pid)}".encode()
+    return HKDF(hashes.SHA256(), 32, salt, info).derive(long_key)
+
+
 def sign_model(priv: Ed25519PrivateKey, arrays: dict, rnd: int, run: int = 0) -> str:
     return priv.sign(_payload(arrays, f"global|{int(run)}|{rnd}")).hex()
 

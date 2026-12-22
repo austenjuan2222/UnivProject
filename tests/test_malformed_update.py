@@ -119,7 +119,7 @@ class InconsistentMetricKeysTest(unittest.TestCase):
         # Codex 第 10 回合：只剩一份合法回覆且 num-test=0 時，本地 MAE 除以零讓整輪當掉
         from results_log import aggregate_train
         out = aggregate_train([{"num-examples": 10, "train-loss": 0.4, "num-test": 0, "local-mae-kmh": 2.0}])
-        self.assertTrue(math.isnan(out["local_mae_kmh"]))
+        self.assertNotIn("local_mae_kmh", out)  # 沒有分母就不寫這欄（合併 codex-review-loop 後統一為略過）
 
     def _logged_train(self, bad):
         # 接上真的紀錄回呼（server_app 的接法），_flush 換掉不寫檔
@@ -162,10 +162,10 @@ class MalformedUpdateTest(unittest.TestCase):
         self.g = GuardedStrategy(Inner(), None, dict(self.keys), on_round=lambda r, s: self.stats.update(s))
         self.g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
 
-    def reply(self, pid, value, n=10, dtype=np.float32, after_tag=None):
+    def reply(self, pid, value, n=10, dtype=np.float32, after_tag=None, extra=None):
         sent = Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train")
         c = RecordDict({"arrays": ArrayRecord({"s": Array(np.asarray(value, dtype))}),
-                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n})})
+                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n, **(extra or {})})})
         attach_update_tag(c, self.keys[pid], 1, pid)
         if after_tag:
             after_tag(c)
@@ -292,6 +292,181 @@ class MalformedUpdateTest(unittest.TestCase):
             return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100, message_type="evaluate"))
         self.g.aggregate_evaluate(1, [ev(10), ev(float("nan")), ev(0)])
         self.assertEqual(got, [1])  # 誤差是 NaN 的照樣留（模型發散要記錄），只擋加權壞掉的
+
+    def test_signed_list_train_loss_is_rejected_without_aborting_round(self):
+        # HMAC 只證明來源：合法金鑰簽的 train-loss=[0.5] 之後在紀錄的 float() 會讓整輪當掉
+        self.g.aggregate_train(1, [self.reply(0, [1, 1], extra={"train-loss": 0.5}),
+                                   self.reply(1, [1, 1], extra={"train-loss": [0.5]}),
+                                   self.reply(2, [1, 1], extra={"train-loss": float("nan")})])
+        self.assertEqual(self.seen[-1], [0, 2])  # NaN 損失照留（發散要照實記錄）
+        self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_signed_list_eval_metric_is_rejected_without_aborting_round(self):
+        got = []
+        self.g.inner.aggregate_evaluate = lambda rnd, replies: got.append(len(replies))
+        def ev(pid, **bad):  # 每台 VD 各自的節點：同一節點只算第一份，會讓測試失去意義
+            m = {"partition-id": pid, "num-examples": 10, "eval-loss": 1.0, "mae-kmh": 1.0, "mse-kmh": 1.0, **bad}
+            c = RecordDict({"metrics": MetricRecord(m)})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        self.g.aggregate_evaluate(1, [ev(0, **{"mae-kmh": [1.0]}), ev(1, **{"mse-kmh": [1.0, 2.0]}), ev(2)])
+        self.assertEqual(got, [1])
+
+    def test_signed_nan_or_inf_count_metrics_are_rejected(self):
+        # 損失可以是 NaN，但之後要 int() 的計數欄位不行：diverged=NaN、dp-steps=inf 會讓紀錄當掉
+        for bad in ({"diverged": float("nan")}, {"dp-steps": float("inf")}, {"diverged": 2},
+                    {"dp-steps": 1.5}, {"num-test": -1}, {"round": float("nan")}):
+            self.g.aggregate_train(1, [self.reply(0, [1, 1]), self.reply(1, [1, 1], extra=bad), self.reply(2, [1, 1])])
+            self.assertEqual(self.seen[-1], [0, 2], bad)
+
+    def test_signed_nan_ft_diverged_eval_is_dropped(self):
+        got = []
+        self.g.inner.aggregate_evaluate = lambda rnd, replies: got.append(len(replies))
+        def ev(pid, **bad):
+            m = {"partition-id": pid, "num-examples": 10, "eval-loss": 1.0, "ft-diverged": 0, **bad}
+            c = RecordDict({"metrics": MetricRecord(m)})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        self.g.aggregate_evaluate(1, [ev(0, **{"ft-diverged": float("nan")}), ev(1, **{"num-jam": float("inf")}), ev(2)])
+        self.assertEqual(got, [1])
+
+
+class MetricKeysetTest(unittest.TestCase):
+    """真正的 FedAvg 要求所有回覆指標鍵相同，否則拋例外讓整次訓練中止：合法簽章多一個或少一個欄位的回覆要先擋掉。"""
+    def setUp(self):
+        from flwr.serverapp.strategy import FedAvg
+        self.keys = {p: bytes([p + 1]) * 32 for p in range(3)}
+        self.stats = {}
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        self.g = GuardedStrategy(Inner(), None, dict(self.keys), on_round=lambda r, s: self.stats.update(s))
+        self.g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
+
+    def reply(self, pid, extra=None, drop=(), dtype=np.float32):
+        m = {"partition-id": pid, "num-examples": 10, "train-loss": 1.0, "round": 1, **(extra or {})}
+        for k in drop:
+            m.pop(k)
+        c = RecordDict({"arrays": ArrayRecord({"s": Array(np.ones(2, dtype))}), "metrics": MetricRecord(m)})
+        attach_update_tag(c, self.keys[pid], 1, pid)
+        return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+    def test_extra_or_missing_train_metric_key_is_rejected(self):
+        for bad in (self.reply(1, extra={"extra": 1}), self.reply(1, drop=("train-loss",))):
+            arrays, _ = self.g.aggregate_train(1, [self.reply(0), bad, self.reply(2)])
+            self.assertIsNotNone(arrays)
+            self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_float64_update_does_not_turn_global_model_float64(self):
+        # FedAvg 用第一份更新的型別當累加器：float64 排第一，全域模型就變 float64，所有 VD 拒收（client_app 只收 float32）
+        for order in ((1, 0, 2), (0, 2, 1)):
+            rs = {0: self.reply(0), 1: self.reply(1, dtype=np.float64), 2: self.reply(2)}
+            arrays, _ = self.g.aggregate_train(1, [rs[p] for p in order])
+            self.assertEqual(arrays["s"].numpy().dtype, np.float32, order)
+            self.assertEqual(self.stats["n_rejected"], 1)
+
+    def test_metric_round_must_match_server_round(self):
+        # 合法簽章（簽的是伺服器的第 1 輪）但指標自報 round=0：紀錄會以第一份回覆的輪次寫進錯的那一輪
+        for pos in (0, 2):
+            rs = [self.reply(0), self.reply(1)]
+            rs.insert(pos, self.reply(2, extra={"round": 0}))
+            arrays, metrics = self.g.aggregate_train(1, rs)
+            self.assertIsNotNone(arrays)
+            self.assertEqual(self.stats["n_rejected"], 1, pos)
+
+    def test_extra_eval_metric_key_is_dropped(self):
+        def ev(pid, **extra):
+            c = RecordDict({"metrics": MetricRecord({"partition-id": pid, "num-examples": 10, "mae-kmh": 1.0, **extra})})
+            attach_update_tag(c, self.keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid,
+                                                       message_type="evaluate"))
+        out = self.g.aggregate_evaluate(1, [ev(0), ev(1, extra=1), ev(2)])
+        self.assertIsNotNone(out)
+        self.assertEqual(self.stats["n_eval_rejected"], 1)
+
+
+class ClientDpCalibrationTest(unittest.TestCase):
+    """client-level DP 的雜訊是 σ·C／人數：閘道剔掉一半回覆後，平均裡每台的影響加倍，雜訊也要照實際人數算。"""
+    def test_noise_uses_accepted_count_not_planned_count(self):
+        from unittest import mock
+        from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
+        from flwr.serverapp.strategy import dp_fixed_clipping
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        keys = {p: bytes([p + 1]) * 32 for p in range(4)}
+        dp = DifferentialPrivacyServerSideFixedClipping(Inner(), noise_multiplier=1.0, clipping_norm=1.0,
+                                                        num_sampled_clients=4)
+        g = GuardedStrategy(dp, None, keys)
+        g.configure_train(1, ArrayRecord({"s": Array(np.zeros(2, np.float32))}), ConfigRecord(), None)
+
+        def reply(pid, value=1.0):
+            c = RecordDict({"arrays": ArrayRecord({"s": Array(np.full(2, value, np.float32))}),
+                            "metrics": MetricRecord({"partition-id": pid, "num-examples": 10, "round": 1})})
+            attach_update_tag(c, keys[pid], 1, pid)
+            return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+        seen = []
+        real = dp_fixed_clipping.compute_stdv
+        with mock.patch.object(dp_fixed_clipping, "compute_stdv",
+                               side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
+            g.aggregate_train(1, [reply(0), reply(1), reply(2, np.nan), reply(3, np.nan)])  # 兩份被閘道擋掉
+        self.assertEqual(seen, [2])
+
+    def _dp_guard(self, n_vd):
+        from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
+
+        class Inner(FedAvg):
+            def configure_train(self, rnd, arrays, config, grid):
+                return []
+
+        self.keys = {p: bytes([p + 1]) * 32 for p in range(n_vd)}
+        dp = DifferentialPrivacyServerSideFixedClipping(Inner(), noise_multiplier=1.0, clipping_norm=1.0,
+                                                        num_sampled_clients=n_vd)
+        g = GuardedStrategy(dp, None, self.keys)
+        g.configure_train(1, ArrayRecord({"a": Array(np.zeros(2, np.float32)), "b": Array(np.zeros(3, np.float32))}),
+                          ConfigRecord(), None)
+        return g
+
+    def _reply(self, pid, n=10, order=("a", "b"), v=0.1):
+        vals = {"a": np.full(2, v, np.float32), "b": np.full(3, v, np.float32)}
+        c = RecordDict({"arrays": ArrayRecord({k: Array(vals[k]) for k in order}),
+                        "metrics": MetricRecord({"partition-id": pid, "num-examples": n, "round": 1})})
+        attach_update_tag(c, self.keys[pid], 1, pid)
+        return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
+
+    def test_reordered_array_keys_do_not_break_dp_clipping(self):
+        # 簽章依名稱排序、閘道依名稱比對，DP 包裝器卻依位置裁剪：只重排鍵（不同形狀）會讓相減當掉
+        g = self._dp_guard(3)
+        arrays, _ = g.aggregate_train(1, [self._reply(0), self._reply(1, order=("b", "a")), self._reply(2)])
+        self.assertEqual(list(arrays.keys()), ["a", "b"])
+
+    def test_zero_norm_update_does_not_abort_dp_round(self):
+        # Flower 的裁剪算 C／範數：送回原封不動的全域模型（或 1e-30 這種平方後下溢的差值）會除以零、整輪中止
+        for v in (0.0, 1e-30):
+            g = self._dp_guard(3)
+            stats = {}
+            g.on_round = lambda r, st: stats.update(st)
+            arrays, _ = g.aggregate_train(1, [self._reply(0), self._reply(1, v=v), self._reply(2)])
+            self.assertIsNotNone(arrays, v)
+            self.assertEqual(stats["n_rejected"], 1)
+
+    def test_unequal_weights_calibrate_noise_to_largest_weight(self):
+        # FedAvg 依樣本數加權：10／90 時第二台佔 0.9，敏感度是 C×0.9，雜訊不能照等權的 C／2 算
+        from unittest import mock
+        from flwr.serverapp.strategy import dp_fixed_clipping
+        g, seen = self._dp_guard(2), []
+        real = dp_fixed_clipping.compute_stdv
+        with mock.patch.object(dp_fixed_clipping, "compute_stdv",
+                               side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
+            g.aggregate_train(1, [self._reply(0, n=10), self._reply(1, n=90)])
+        self.assertAlmostEqual(seen[0], 100 / 90)
 
 
 if __name__ == "__main__":

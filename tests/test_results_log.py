@@ -84,6 +84,21 @@ class AggregateTest(unittest.TestCase):
 
 
 class RunLoggerTest(unittest.TestCase):
+    def test_non_scalar_metric_is_skipped_not_crash(self):
+        # 沒開安全閘道時也不能讓列表型指標在 float() 讓伺服器當掉
+        with tempfile.TemporaryDirectory() as d:
+            log = RunLogger(Path(d) / "run", config={})
+            good = {"round": 1, "partition-id": 0, "num-examples": 10, "train-loss": 1.0}
+            agg = log.on_train([good, {**good, "partition-id": 1, "train-loss": [0.5]}])
+            self.assertEqual(agg["train_loss"], 1.0)
+            ev = {"round": 1, "partition-id": 0, "num-examples": 5, "eval-loss": 0.2, "mae-kmh": 3.0, "mse-kmh": 9.0}
+            log.on_eval([ev, {**ev, "partition-id": 1, "mae-kmh": [3.0]}, {**ev, "partition-id": 2, "num-examples": "5"}])
+            log.on_train([{**good, "round": 2, "diverged": float("nan")}, {**good, "round": 2, "dp-steps": float("inf")}])
+            log.on_eval([{**ev, "round": 2, "ft-diverged": float("nan")}])
+            # 誠實 VD 都斷線、只剩自報 0 筆測試資料的回覆：本地 MAE 沒有分母，略過而不是除以零
+            agg = log.on_train([{**good, "round": 3, "num-test": 0, "local-mae-kmh": 1.0}])
+            self.assertNotIn("local_mae_kmh", agg)
+
     def test_incomplete_replies_are_skipped_not_crash(self):
         # 可用性：VD 少送欄位或送負的 MSE，不能讓紀錄程式（進而整個伺服器）當掉
         with tempfile.TemporaryDirectory() as d:
