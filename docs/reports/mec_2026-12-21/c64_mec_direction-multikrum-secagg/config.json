@@ -1,0 +1,33 @@
+{
+  "data_dir": "/tmp/realdata/data/processed_28d_64",
+  "out": "/tmp/mecreal/c64_mec_direction-multikrum-secagg",
+  "configs": [
+    "mec:direction-multikrum-secagg"
+  ],
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "rounds": 20,
+  "local_epochs": 1,
+  "batch_size": 64,
+  "lr": 0.2,
+  "sigma": 1.1,
+  "clip": 1.0,
+  "hidden": 32,
+  "lookback": 12,
+  "calendar": "tod",
+  "byzantine_f": 3,
+  "attack_ids": "",
+  "attack_concentrate": 0,
+  "attack_spread": 0,
+  "attack_groups": "size:16",
+  "attack_type": "flip",
+  "attack_scale": 10.0,
+  "norm_cap": 2.0,
+  "vd_loss": 0.0,
+  "cell_outage": 0.0,
+  "cells": "size:8",
+  "attack": []
+}

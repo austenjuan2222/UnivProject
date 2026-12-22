@@ -1,0 +1,80 @@
+{"round": 1, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 103, "vd": 3, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 106, "vd": 6, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 1, "node": 99, "vd": 2, "kind": "bad_record_mac", "severity": "fatal", "detail": ""}
+{"round": 1, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 1, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 2, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 103, "vd": 3, "kind": "bad_record_mac", "severity": "fatal", "detail": ""}
+{"round": 2, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 106, "vd": 6, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 2, "node": 99, "vd": 2, "kind": "bad_record_mac", "severity": "fatal", "detail": ""}
+{"round": 2, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 2, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 3, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 101, "vd": 1, "kind": "replay", "severity": "warning", "detail": ""}
+{"round": 3, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 103, "vd": 3, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 106, "vd": 6, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 3, "node": 101, "vd": 1, "kind": "bad_record_mac", "severity": "fatal", "detail": ""}
+{"round": 3, "node": 99, "vd": 2, "kind": "bad_record_mac", "severity": "fatal", "detail": ""}
+{"round": 3, "node": 99, "vd": null, "kind": "lockout", "severity": "warning", "detail": "3 consecutive failures (bad_record_mac); locked 3 rounds"}
+{"round": 3, "node": 101, "vd": null, "kind": "flood", "severity": "warning", "detail": "2 messages in one round (limit 1)"}
+{"round": 3, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 3, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 4, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 103, "vd": 3, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 105, "vd": 5, "kind": "duplicate_from_node", "severity": "warning", "detail": "only the first valid message per round counts"}
+{"round": 4, "node": 105, "vd": 5, "kind": "duplicate_from_node", "severity": "warning", "detail": "only the first valid message per round counts"}
+{"round": 4, "node": 105, "vd": 5, "kind": "duplicate_from_node", "severity": "warning", "detail": "only the first valid message per round counts"}
+{"round": 4, "node": 105, "vd": 5, "kind": "duplicate_from_node", "severity": "warning", "detail": "only the first valid message per round counts"}
+{"round": 4, "node": 105, "vd": 5, "kind": "duplicate_from_node", "severity": "warning", "detail": "only the first valid message per round counts"}
+{"round": 4, "node": 106, "vd": 6, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 4, "node": 99, "vd": null, "kind": "blocked_while_locked", "severity": "warning", "detail": "locked through round 6"}
+{"round": 4, "node": 105, "vd": null, "kind": "flood", "severity": "warning", "detail": "6 messages in one round (limit 1)"}
+{"round": 4, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 4, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 5, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 103, "vd": 3, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 106, "vd": 6, "kind": "bad_shape", "severity": "warning", "detail": ""}
+{"round": 5, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 5, "node": 99, "vd": null, "kind": "blocked_while_locked", "severity": "warning", "detail": "locked through round 6"}
+{"round": 5, "node": 106, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [25291] vs round median 7312"}
+{"round": 5, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 5, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 5, "node": 102, "vd": 2, "kind": "bad_model_signature", "severity": "fatal", "detail": "VD refused the global model"}
+{"round": 6, "node": 100, "vd": 0, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 101, "vd": 1, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 102, "vd": 2, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 103, "vd": 3, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 104, "vd": 4, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 105, "vd": 5, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 106, "vd": 6, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 107, "vd": 7, "kind": "accepted", "severity": "info", "detail": ""}
+{"round": 6, "node": 99, "vd": null, "kind": "blocked_while_locked", "severity": "warning", "detail": "locked through round 6"}
+{"round": 6, "node": 77, "vd": 4, "kind": "id_binding_mismatch", "severity": "warning", "detail": "node registered as None"}
+{"round": 6, "node": 99, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
+{"round": 6, "node": 99, "vd": null, "kind": "size_anomaly", "severity": "warning", "detail": "sizes [350] vs round median 7312"}
+{"round": 6, "node": 77, "vd": null, "kind": "unknown_node", "severity": "warning", "detail": "1 messages from unregistered node"}
