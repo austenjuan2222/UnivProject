@@ -79,6 +79,8 @@ def test_end_to_end_small(raw, tmp_path, monkeypatch):
     assert jam.n == 24 and jam.vds == 1                                      # 2 小時 × 12 筆，只有北向
     p = pd.read_pickle(out / "pred_s1.pkl")
     assert allh.naive.iloc[0] == pytest.approx((p["last"] - p["y"]).abs()[p.time >= "2024-03-14"].mean(), rel=1e-4)
+    gate = g[(g.period == "連假") & (g.group == "已在塞（最後一筆<60）") & (g.method == "base+ft+gate60")].iloc[0]
+    assert gate.mae == pytest.approx(gate.naive, rel=1e-6)                   # 已在塞就完全等於 naive
     v = pd.read_csv(out / "volume.csv")
     assert v[v.group == "連假"].volume_change_pct.iloc[0] == pytest.approx(50, abs=0.1)
 

@@ -50,7 +50,7 @@ FOLDS = {
                         "平常日（前一天）": ["2024-03-06", "2024-03-13", "2024-03-20"]}},
 }
 PAIRS = [("連假", "平常日"), ("連假前一天", "平常日（前一天）")]
-METHODS = ["base", "base+ft", "base+ft+sel"]
+METHODS = ["base", "base+ft", "base+ft+sel", "base+ft+gate60"]
 MIN_DAYS, MIN_VDS, MIN_N = 3, 10, 1000   # 低於任一項就標「樣本不足，不下結論」
 
 
@@ -140,6 +140,7 @@ def load_preds(out: Path, seeds: list[int], fold: dict) -> pd.DataFrame:
     df = None
     for s in seeds:
         p = pd.read_pickle(out / f"pred_s{s}.pkl")
+        p["base+ft+gate60"] = p["base+ft"].where(p["last"] >= JAM_KMH, p["last"])  # 最後一筆 < 60 就用 naive（固定規則）
         if df is None:
             df = p[["vdid", "time", "y", "last", "trend"]].copy()
             df["ae_naive"] = (p["last"] - p["y"]).abs()
