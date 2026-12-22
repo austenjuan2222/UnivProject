@@ -8,6 +8,7 @@
 | Demo 流程 | `docs/demo_script.md` |
 | 參考文獻草稿（年份、會議未核對） | `docs/references.md` |
 | 資安 Demo 紀錄 | `docs/reports/security_demo_2026-12-21/` |
+| 桌機實跑 Demo 截圖、2.2 節圖說、錄影檢查表（2026-12-22） | `docs/reports/final_demo_2026-12-22/` |
 | 5.3 節補充草稿（未放進 Word） | `docs/report_5_3_draft.md` |
 | MEC 兩層聚合實驗結果（12 組） | `docs/reports/mec_2026-12-21/` |
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
