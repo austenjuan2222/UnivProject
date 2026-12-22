@@ -1,0 +1,4 @@
+mae_kmh,naive_mae_kmh,config,seed,rejected_attackers,rejected_honest,secagg_clipped,f_used,skipped_rounds,cloud_uploads_per_round,seconds
+2.247938142815217,2.5479153739619376,mec:direction-multikrum-cap-secagg,1,0,60,0,3/0,0,2,41.6
+2.2471696011306066,2.5479153739619376,mec:direction-multikrum-cap-secagg,2,0,60,0,3/0,0,2,41.1
+2.251896700883275,2.5479153739619376,mec:direction-multikrum-cap-secagg,3,0,60,0,3/0,0,2,43.2

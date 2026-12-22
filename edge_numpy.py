@@ -36,17 +36,30 @@ def per_sample_grads(p: dict, X: np.ndarray, y: np.ndarray, residual: bool = Tru
             W0: d1[:, :, None] * X[:, None, :], B0: d1}
 
 
+def grad_sum(p: dict, X: np.ndarray, y: np.ndarray, residual: bool = True, loss: str = "mse",
+             clip: float | None = None) -> dict:
+    """逐筆梯度（可先各自裁剪到 L2 ≤ clip）的總和；等於 per_sample_grads 裁剪後相加，但不展開每筆的矩陣。
+
+    每筆的權重梯度是外積 d·hᵀ，範數等於 |d|·|h|，所以裁剪係數不必先存下每筆梯度就能算。
+    """
+    a1, h1, a2, h2, out = _forward(p, X)
+    r = out + (X[:, -1] if residual else 0) - y
+    g = np.sign(r) if loss == "l1" else 2 * r
+    d2 = (g[:, None] * p[W2][0]) * (a2 > 0)
+    d1 = (d2 @ p[W1]) * (a1 > 0)
+    if clip is not None:
+        sq = lambda v: (v ** 2).sum(1)  # noqa: E731
+        norms = np.sqrt(g ** 2 * (sq(h2) + 1) + sq(d2) * (sq(h1) + 1) + sq(d1) * (sq(X) + 1))
+        f = np.minimum(1.0, clip / (norms + 1e-6))                      # 和 Opacus 一樣的裁剪係數
+        g, d2, d1 = g * f, d2 * f[:, None], d1 * f[:, None]
+    return {W2: (g @ h2)[None], B2: g.sum(keepdims=True), W1: d2.T @ h1, B1: d2.sum(0), W0: d1.T @ X, B0: d1.sum(0)}
+
+
 def dp_step(p: dict, X: np.ndarray, y: np.ndarray, lr: float, sigma: float, clip: float,
             expected_batch: float, rng: np.random.Generator, residual: bool = True) -> dict:
-    gs = per_sample_grads(p, X, y, residual) if len(y) else {k: np.zeros((0,) + v.shape) for k, v in p.items()}
-    norms = np.sqrt(sum((v.reshape(len(y), -1) ** 2).sum(1) for v in gs.values())) if len(y) else np.zeros(0)
-    factor = np.minimum(1.0, clip / (norms + 1e-6))                     # 和 Opacus 一樣的裁剪係數
-    out = {}
-    for k, v in p.items():
-        s = np.tensordot(factor, gs[k], axes=1) if len(y) else np.zeros_like(v)
-        noisy = (s + rng.normal(0.0, sigma * clip, v.shape)) / expected_batch
-        out[k] = (v - lr * noisy).astype(np.float32)
-    return out
+    s = grad_sum(p, X, y, residual, clip=clip)                          # 空批次時總和是 0，仍要加噪
+    return {k: (v - lr * (s[k] + rng.normal(0.0, sigma * clip, v.shape)) / expected_batch).astype(np.float32)
+            for k, v in p.items()}
 
 
 def sampling(n: int, batch_size: int) -> tuple[float, int, int]:
