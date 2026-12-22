@@ -1,6 +1,6 @@
 """Vercel 函式：GET /api/forecast → 32 台 VD 的即時預測（JSON）。
 
-先試 Google Cloud Run（環境變數 FORECAST_URL、FORECAST_TOKEN；台灣機房直接抓高公局，桌機可關機）。
+先試 Google Cloud Run（環境變數 TAIWAN_FORECAST_URL、TAIWAN_FORECAST_TOKEN；台灣機房直接抓高公局，桌機可關機）。
 沒設定或連不到時試桌機：讀 GitHub 上的 tunnel.json 取得桌機 Cloudflare 通道網址，轉抓桌機的 /api/forecast
 （桌機直接抓高公局，不用 TDX 金鑰）。桌機通道沒開時，有設 Redis 就改用雲端版（collect.py 從 TDX 收的資料）。
 CDN 快取 60 秒。
@@ -38,10 +38,10 @@ def fetch(url: str, timeout: float, headers: dict | None = None) -> bytes:
 
 
 def cloud_run(env, fetch=fetch) -> bytes:
-    base = env["FORECAST_URL"].strip().rstrip("/")
+    base = env["TAIWAN_FORECAST_URL"].strip().rstrip("/")
     if not CLOUD_RUN.fullmatch(base):
-        raise ValueError("FORECAST_URL 不是 https://*.run.app")
-    body = fetch(base + "/api/forecast", 15.0, {"Authorization": f"Bearer {env['FORECAST_TOKEN'].strip()}"})
+        raise ValueError("TAIWAN_FORECAST_URL 不是 https://*.run.app")
+    body = fetch(base + "/api/forecast", 15.0, {"Authorization": f"Bearer {env['TAIWAN_FORECAST_TOKEN'].strip()}"})
     data = json.loads(body) if len(body) <= MAX_BYTES else None
     if not isinstance(data, dict) or "vds" not in data:
         raise ValueError("Cloud Run 回傳的不是預測 JSON")
@@ -78,7 +78,7 @@ def cloud(cfg, now=None, load=store.load) -> dict:
 def respond(cfg, relay=relay, cloud=cloud, cloud_run=cloud_run, env=os.environ) -> tuple[bytes, str]:
     """Cloud Run → 桌機通道 → 有 Redis 就用雲端版。回傳（內容, Cache-Control）。"""
     ok = "public, s-maxage=60, stale-while-revalidate=120"
-    if env.get("FORECAST_URL"):
+    if env.get("TAIWAN_FORECAST_URL"):
         try:
             return cloud_run(env), ok
         except Exception as e:  # noqa: BLE001 - 只印類別：標頭格式錯誤的訊息會帶出 token

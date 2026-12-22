@@ -67,8 +67,8 @@ class RespondOrderTest(unittest.TestCase):
 
 
 class CloudRunTest(unittest.TestCase):
-    """設了 FORECAST_URL／FORECAST_TOKEN 就先用 Google Cloud Run（24 小時收高公局資料）。"""
-    ENV = {"FORECAST_URL": "https://vd-abc-de.a.run.app/", "FORECAST_TOKEN": " t0k "}
+    """設了 TAIWAN_FORECAST_URL／TAIWAN_FORECAST_TOKEN 就先用 Google Cloud Run（24 小時收高公局資料）。"""
+    ENV = {"TAIWAN_FORECAST_URL": "https://vd-abc-de.a.run.app/", "TAIWAN_FORECAST_TOKEN": " t0k "}
 
     def test_sends_token_and_relays_verbatim(self):
         body, seen = b'{"vds": [1]}', []
@@ -82,7 +82,7 @@ class CloudRunTest(unittest.TestCase):
     def test_token_only_goes_to_cloud_run_https(self):
         for bad in ["http://a.run.app", "https://evil.com", "https://a.run.app.evil.com", "https://evil.com/a.run.app"]:
             with self.assertRaises(ValueError, msg=bad):
-                cloud.cloud_run({**self.ENV, "FORECAST_URL": bad}, lambda *a: self.fail("不該連線"))
+                cloud.cloud_run({**self.ENV, "TAIWAN_FORECAST_URL": bad}, lambda *a: self.fail("不該連線"))
 
     def test_rejects_reply_without_forecast(self):
         for bad in [b"<html>502</html>", b'{"error": "x"}', b"[]"]:
