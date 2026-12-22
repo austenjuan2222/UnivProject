@@ -434,11 +434,13 @@ class ClientDpCalibrationTest(unittest.TestCase):
                           ConfigRecord(), None)
         return g
 
-    def _reply(self, pid, n=10, order=("a", "b"), v=0.1):
+    def _reply(self, pid, n=10, order=("a", "b"), v=0.1, drop=()):
         vals = {"a": np.full(2, v, np.float32), "b": np.full(3, v, np.float32)}
         c = RecordDict({"arrays": ArrayRecord({k: Array(vals[k]) for k in order}),
                         "metrics": MetricRecord({"partition-id": pid, "num-examples": n,
                                                  "unit-weight": 1, "round": 1})})
+        for k in drop:
+            del c["metrics"][k]
         attach_update_tag(c, self.keys[pid], 1, pid)
         return Message(content=c, reply_to=Message(content=RecordDict(), dst_node_id=100 + pid, message_type="train"))
 
@@ -479,6 +481,14 @@ class ClientDpCalibrationTest(unittest.TestCase):
                                side_effect=lambda s, c, n: seen.append(n) or real(s, c, n)):
             g.aggregate_train(1, [self._reply(0, n=10), self._reply(1, n=12), self._reply(2, n=15)])
         self.assertEqual(seen, [3])
+
+    def test_replies_missing_the_weight_key_do_not_abort_round(self):
+        g, stats = self._dp_guard(3, "unit-weight"), {}
+        g.on_round = lambda r, st: stats.update(st)
+        drop = ("unit-weight",)
+        arrays, _ = g.aggregate_train(1, [self._reply(0, drop=drop), self._reply(1, drop=drop), self._reply(2)])
+        self.assertIsNotNone(arrays)
+        self.assertEqual(stats["n_rejected"], 2)
 
 
 if __name__ == "__main__":
