@@ -52,3 +52,11 @@ def test_bands_and_regions():
     assert [region(k) for k in (0, 99.9, 100, 249.9, 250, 372.9)] == ["北段", "北段", "中段", "中段", "南段", "南段"]
     assert parse_fold("w4") == ("w4", "2024-03-25", "2024-04-01")
     assert parse_fold("w2:2024-03-11:2024-03-18") == ("w2", "2024-03-11", "2024-03-18")
+
+
+def test_vd_with_empty_training_segment_yields_no_test_windows():
+    df = _frame(days=10)
+    df.loc[: 8 * 288, "speed"] = np.nan          # 前 80% 全缺（2 月某台 VD 的實況），測試段有資料
+    with np.errstate(all="ignore"), pytest.warns(RuntimeWarning):
+        d = split_with_times(df, parse_fold("main"), 12, "tod")
+    assert len(d["y_test"]) == len(d["t_test"]) == 0

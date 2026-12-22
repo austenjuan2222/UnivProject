@@ -2,6 +2,9 @@
 
 第 73 項（`docs/nationwide_eval.md`）發現三個弱點：晨峰只比 naive 好 1～2.5%、北段北向（km < 100，往基隆）三週都輸 7～10%、
 塞車（實際 < 60 km/h）時模型 MAE 8.5～9.1 比 naive 7.0～7.2 差。這份記錄誤差從哪來、試了哪些改法、前後比較。
+> **2026-12-22 更新（第 75 項，`docs/weak_spot_v2.md`）**：塞車時建議改用 gate60 取代 sel。下面不採用 gate60 的理由（順暢時段變差 0.014）
+> 是用事後的實際車速分組造成的；春節連假時 sel 整體輸給 naive，gate60 仍然贏。
+
 原始數字在 `docs/reports/weak_spot_2026-12-21/`（`summary.md` 全表、`groups.csv`、`error_sources.csv`）。
 
 ## 結論
