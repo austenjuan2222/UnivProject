@@ -1,9 +1,14 @@
 """過去修過的 bug 的屬性測試（三）：驗證檢查、更新長度上限、Krum 系列聚合。方括號是當初修正的 commit。"""
+import unittest
 from collections import Counter, deque
 
 import numpy as np
 import pytest
 from flwr.serverapp.strategy import FedAvg
+try:
+    import hypothesis  # noqa: F401
+except ImportError as e:  # 沒裝 Hypothesis 的電腦：略過屬性測試，其他測試照跑
+    raise unittest.SkipTest("要先 pip install hypothesis") from e
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 

@@ -2,6 +2,7 @@
 
 共同的底線：一台持合法金鑰的 VD 不管回什麼，都不能讓整輪當掉、不能把全域模型弄成 NaN，也不能連累誠實 VD。
 """
+import unittest
 import io
 import json
 import math
@@ -12,6 +13,10 @@ import numpy as np
 import pytest
 from flwr.app import Array, ArrayRecord, ConfigRecord, MetricRecord, RecordDict
 from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, dp_fixed_clipping
+try:
+    import hypothesis  # noqa: F401
+except ImportError as e:  # 沒裝 Hypothesis 的電腦：略過屬性測試，其他測試照跑
+    raise unittest.SkipTest("要先 pip install hypothesis") from e
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 

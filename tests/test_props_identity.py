@@ -1,4 +1,5 @@
 """過去修過的 bug 的屬性測試（二）：VD 身分綁定、撤銷、金鑰輪替與到期。方括號是當初修正的 commit。"""
+import unittest
 import json
 import os
 import shutil
@@ -8,6 +9,10 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+try:
+    import hypothesis  # noqa: F401
+except ImportError as e:  # 沒裝 Hypothesis 的電腦：略過屬性測試，其他測試照跑
+    raise unittest.SkipTest("要先 pip install hypothesis") from e
 from hypothesis import given, settings
 from hypothesis import strategies as st
 

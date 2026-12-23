@@ -3,12 +3,17 @@
 World 是一個小型聯邦：真的 VD 端程式（公告、一致性、復原回合）＋真的伺服器閘道，只有網路是假的，
 可以在任何一步讓 VD 斷線、或改掉回覆的內容。
 """
+import unittest
 import tempfile
 
 import numpy as np
 import pytest
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from flwr.app import ConfigRecord, Context, Error, Message, MetricRecord, RecordDict
+try:
+    import hypothesis  # noqa: F401
+except ImportError as e:  # 沒裝 Hypothesis 的電腦：略過屬性測試，其他測試照跑
+    raise unittest.SkipTest("要先 pip install hypothesis") from e
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 

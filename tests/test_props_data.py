@@ -1,4 +1,5 @@
 """過去修過的 bug 的屬性測試（五）：資料前處理、VD 端訓練、int8、統計與輸出。方括號是當初修正的 commit。"""
+import unittest
 import copy
 import csv
 import datetime as dt
@@ -18,6 +19,10 @@ import pandas as pd
 import pytest
 import torch
 from flwr.app import Array, ArrayRecord, ConfigRecord, Context, Message, RecordDict
+try:
+    import hypothesis  # noqa: F401
+except ImportError as e:  # 沒裝 Hypothesis 的電腦：略過屬性測試，其他測試照跑
+    raise unittest.SkipTest("要先 pip install hypothesis") from e
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
