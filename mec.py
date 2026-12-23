@@ -24,7 +24,14 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from secagg import FRAC_BITS, count_clipped, mask_update, unmask_sum
 
 _DIR = re.compile(r"-([NS])-")
+_ROAD = re.compile(r"^VD-([^-]+)-")
 _KM = re.compile(r"-[NS]-(\d+(?:\.\d+)?)")
+
+
+def vd_road(vdid: str) -> str:
+    """VDID 裡的國道編號（N1、N3、N1H…）；看不出來回傳空字串。里程只有在同一條國道上才能比較。"""
+    m = _ROAD.match(vdid)
+    return m.group(1) if m else ""
 
 
 def vd_direction(vdid: str) -> str:
@@ -43,23 +50,27 @@ def assign_mec(vdids: list[str], mode: str) -> list[list[int]]:
 
     mode：
     - "none"：不分層，全部一組（等於單層聯邦學習）；
-    - "direction"：北向、南向各一台 MEC（同方向的路段通常屬於同一個營運轄區）；
-    - "size:K"：先依（方向, 里程）排序，再每 K 台相鄰 VD 一台 MEC（模擬沿線每隔幾公里一座基地台）。
+    - "direction"：每條國道的北向、南向各一台 MEC（同方向的路段通常屬於同一個營運轄區）；
+    - "size:K"：每條國道各自依（方向, 里程）排序，再每 K 台相鄰 VD 一台 MEC（模擬沿線每隔幾公里一座基地台）。
+    不同國道不會分在同一組；只有一條國道時，分組和以前完全相同。
     """
     idx = list(range(len(vdids)))
     if mode == "none":
         return [idx]
-    order = sorted(idx, key=lambda i: (vd_direction(vdids[i]), vd_km(vdids[i]), i))
+    order = sorted(idx, key=lambda i: (vd_road(vdids[i]), vd_direction(vdids[i]), vd_km(vdids[i]), i))
     if mode == "direction":
-        groups: dict[str, list[int]] = {}
+        groups: dict[tuple[str, str], list[int]] = {}
         for i in order:
-            groups.setdefault(vd_direction(vdids[i]) or "?", []).append(i)
+            groups.setdefault((vd_road(vdids[i]), vd_direction(vdids[i]) or "?"), []).append(i)
         return [g for _, g in sorted(groups.items())]
     if mode.startswith("size:"):
         k = int(mode.split(":", 1)[1])
         if k < 1:
             raise ValueError(f"MEC 每組至少 1 台 VD，收到 {k}")
-        return [order[s:s + k] for s in range(0, len(order), k)]
+        roads: dict[str, list[int]] = {}
+        for i in order:
+            roads.setdefault(vd_road(vdids[i]), []).append(i)
+        return [g[s:s + k] for g in roads.values() for s in range(0, len(g), k)]
     raise ValueError(f"未知的 MEC 分組方式：{mode}（可用 none、direction、size:K）")
 
 

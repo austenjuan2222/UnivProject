@@ -57,6 +57,23 @@ def history_tuples(history: Optional[dict]) -> list[tuple[float, float, int]]:
     return list(zip(history["sigma"], history["q"], history["steps"]))
 
 
+def client_level_blocker(cfg: dict) -> str | None:
+    """client-level ε 不成立的原因；成立時回傳 None。
+
+    雜訊按「平均」的敏感度 C／n 校準，前提是多一台 VD 只多它自己那一份。下列設定會讓一台 VD 影響別台的
+    更新要不要收、縮多少（反例見 tests/test_hidden_rules.py 的 B2），或讓一台可移動到 C（中位數、Krum）。"""
+    why = []
+    if str(cfg.get("aggregator", "fedavg")) != "fedavg":
+        why.append("aggregator 不是 fedavg")
+    if str(cfg.get("validation-dir", "")):
+        why.append("開了 validation-dir 檢查")
+    if bool(cfg.get("collusion-filter", False)):
+        why.append("開了 collusion-filter")
+    if float(cfg.get("norm-cap", 0.0)):
+        why.append("開了 norm-cap")
+    return "、".join(why) or None
+
+
 def client_level_epsilon(noise_multiplier: float, rounds: int, delta: float,
                          sample_rate: float = 1.0) -> float:
     """client-level DP-FedAvg（更新量裁剪後在伺服器加噪）的累計 ε。
