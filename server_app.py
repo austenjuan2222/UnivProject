@@ -30,6 +30,11 @@ logging.getLogger("flwr").setLevel(logging.INFO)
 app = ServerApp()
 
 
+def _new_model(cfg: dict) -> TrafficModel:
+    return TrafficModel(int(cfg["lookback"]), int(cfg["hidden-size"]), bool(cfg.get("residual", False)),
+                        n_calendar(str(cfg.get("calendar", ""))) + int(bool(cfg.get("lag-day", False))))
+
+
 def _versions() -> dict:
     out = {}
     for pkg in ("flwr", "torch", "opacus", "numpy", "pandas"):
@@ -215,9 +220,8 @@ def main(grid: Grid, context: Context) -> None:
     if str(cfg.get("validation-dir", "")):
         refs = _reference_sets(cfg, set(vdids.values()), int(cfg.get("validation-vds", 4)), int(cfg.get("validation-offset", 0)))
         contrast = float(cfg.get("validation-contrast", 0.0))
-        validation_filter = ValidationFilter(jam_scorer(refs, lambda: TrafficModel(
-            int(cfg["lookback"]), int(cfg["hidden-size"]), bool(cfg.get("residual", False)),
-            n_calendar(str(cfg.get("calendar", ""))) + int(bool(cfg.get("lag-day", False)))), free=contrast > 0),
+        validation_filter = ValidationFilter(
+            jam_scorer(refs, lambda: _new_model(cfg), free=contrast > 0),
             float(cfg.get("validation-z", 3.0)), margin=float(cfg.get("validation-margin", 0.0)),
             group=int(cfg.get("validation-group", 1)), seed=int(cfg["seed"]),
             memory=float(cfg.get("validation-memory", 0.0)),
@@ -242,10 +246,7 @@ def main(grid: Grid, context: Context) -> None:
                                secagg_frac_bits=int(cfg.get("secagg-frac-bits", 12)),
                                secagg_shamir=secure_agg and bool(cfg.get("secagg-shamir", False)),
                                secagg_neighbors=int(cfg.get("secagg-neighbors", 0)), key_expiry=expiry)
-    init = ArrayRecord(TrafficModel(int(cfg["lookback"]), int(cfg["hidden-size"]),
-                                    bool(cfg.get("residual", False)),
-                                    n_calendar(str(cfg.get("calendar", "")))
-                                    + int(bool(cfg.get("lag-day", False)))).state_dict())
+    init = ArrayRecord(_new_model(cfg).state_dict())
     result = strategy.start(grid=grid, initial_arrays=init, num_rounds=num_rounds,
                             train_config=ConfigRecord({}), evaluate_config=ConfigRecord({}))
 

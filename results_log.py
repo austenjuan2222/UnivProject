@@ -19,47 +19,47 @@ CLIENT_FIELDS = ["round", "partition", "vdid", "num_train", "train_loss", "epsil
                  "ft_mae_kmh", "ft_epsilon", "diverged", "ft_diverged", "attack_alpha"]
 
 
-def _wmean(replies, key):
-    tot = sum(float(r["num-examples"]) for r in replies)
-    return sum(float(r["num-examples"]) * float(r[key]) for r in replies) / tot if tot else float("nan")
+def _wmean(replies, key, weight="num-examples"):
+    tot = sum(float(r[weight]) for r in replies)
+    return sum(float(r[weight]) * float(r[key]) for r in replies) / tot if tot else float("nan")
+
+
+def _opt(r: dict, key: str, cast=float):
+    return cast(r[key]) if key in r else None
+
+
+def _all_have(replies, *keys) -> bool:
+    return bool(replies) and all(k in r for r in replies for k in keys)
 
 
 def aggregate_train(replies: list[dict]) -> dict:
     out = {"train_loss": _wmean(replies, "train-loss"),
            # 本地訓練發散、改回傳全域模型的 client 數（見 client_app.train_fn）
            "n_diverged": sum(int(r.get("diverged", 0)) for r in replies)}
-    if replies and all("local-mae-kmh" in r and "num-test" in r for r in replies):
-        tot = sum(float(r["num-test"]) for r in replies)
-        if tot:  # 只剩 0 筆測試資料的回覆時沒有分母，略過（和沒有回報本地 MAE 時一樣不寫這欄）
-            out["local_mae_kmh"] = sum(float(r["num-test"]) * float(r["local-mae-kmh"]) for r in replies) / tot
+    # 只剩 0 筆測試資料的回覆時沒有分母，略過（和沒有回報本地 MAE 時一樣不寫這欄）
+    if _all_have(replies, "local-mae-kmh", "num-test") and any(float(r["num-test"]) for r in replies):
+        out["local_mae_kmh"] = _wmean(replies, "local-mae-kmh", "num-test")
     # Edge 運算成本：每個 VD 每輪上傳的模型大小，對比「把原始訓練資料傳上雲」的大小
-    if replies and all("upload-bytes" in r for r in replies):
-        out["upload_kb"] = sum(float(r["upload-bytes"]) for r in replies) / len(replies) / 1024
-    if replies and all("raw-bytes" in r for r in replies):
-        out["raw_kb"] = sum(float(r["raw-bytes"]) for r in replies) / len(replies) / 1024
-    if replies and all("train-seconds" in r for r in replies):
+    for col, key in ("upload_kb", "upload-bytes"), ("raw_kb", "raw-bytes"):
+        if _all_have(replies, key):
+            out[col] = sum(float(r[key]) for r in replies) / len(replies) / 1024
+    if _all_have(replies, "train-seconds"):
         out["train_seconds_max"] = max(float(r["train-seconds"]) for r in replies)
     eps = [float(r["epsilon"]) for r in replies if "epsilon" in r]
     if eps:
-        out["epsilon_max"] = max(eps)
-        out["epsilon_mean"] = sum(eps) / len(eps)
+        out["epsilon_max"], out["epsilon_mean"] = max(eps), sum(eps) / len(eps)
     return out
 
 
 def aggregate_eval(replies: list[dict]) -> dict:
-    out = {
-        "eval_loss": _wmean(replies, "eval-loss"),
-        "mae_kmh": _wmean(replies, "mae-kmh"),
-        "rmse_kmh": math.sqrt(_wmean(replies, "mse-kmh")),
-    }
-    if replies and all("naive-mae-kmh" in r for r in replies):
+    out = {"eval_loss": _wmean(replies, "eval-loss"), "mae_kmh": _wmean(replies, "mae-kmh"),
+           "rmse_kmh": math.sqrt(_wmean(replies, "mse-kmh"))}
+    if _all_have(replies, "naive-mae-kmh"):
         out["naive_mae_kmh"] = _wmean(replies, "naive-mae-kmh")
-    if replies and all("num-jam" in r for r in replies):
-        n = sum(float(r["num-jam"]) for r in replies)
-        if n:
-            out["jam_mae_kmh"] = sum(float(r["num-jam"]) * float(r["jam-mae-kmh"]) for r in replies) / n
-            out["jam_bias_kmh"] = sum(float(r["num-jam"]) * float(r["jam-bias-kmh"]) for r in replies) / n
-    if replies and all("ft-mae-kmh" in r for r in replies):
+    if _all_have(replies, "num-jam") and sum(float(r["num-jam"]) for r in replies):
+        out["jam_mae_kmh"] = _wmean(replies, "jam-mae-kmh", "num-jam")
+        out["jam_bias_kmh"] = _wmean(replies, "jam-bias-kmh", "num-jam")
+    if _all_have(replies, "ft-mae-kmh"):
         out["ft_mae_kmh"] = _wmean(replies, "ft-mae-kmh")
     ft_eps = [float(r["ft-epsilon"]) for r in replies if "ft-epsilon" in r]
     if ft_eps:
@@ -148,24 +148,33 @@ class RunLogger:
             warnings.warn(f"{phase}：{len(replies) - len(good)} 份回覆欄位不完整，沒有記錄")
         return good
 
-    def on_train(self, replies: list[dict]) -> dict:
-        replies = self._complete(replies, ("round", "partition-id", "num-examples", "train-loss"), "train")
-        agg = aggregate_train(replies)
+    def _record(self, replies: list[dict], phase: str, need: tuple, aggregate, count_field: str, columns) -> dict:
+        """一輪訓練或評估：彙整值寫進該輪，columns(回覆) 的欄位寫進該輪該 VD。"""
+        replies = self._complete(replies, ("round", "partition-id", "num-examples", *need), phase)
+        agg = aggregate(replies)
         rnd = int(replies[0]["round"]) if replies else 0
-        self._check_count(rnd, len(replies), "train")
-        self.rounds.setdefault(rnd, {"round": rnd}).update(agg, n_train_clients=len(replies))
+        self._check_count(rnd, len(replies), phase)
+        self.rounds.setdefault(rnd, {"round": rnd}).update(agg, **{count_field: len(replies)})
         for r in replies:
-            row = self._client(r)
-            row.update(num_train=int(r["num-examples"]), train_loss=float(r["train-loss"]),
-                       epsilon=float(r["epsilon"]) if "epsilon" in r else None,
-                       dp_steps=int(r["dp-steps"]) if "dp-steps" in r else None,
-                       sample_rate=float(r["sample-rate"]) if "sample-rate" in r else None,
-                       local_mae_kmh=float(r["local-mae-kmh"]) if "local-mae-kmh" in r else None,
-                       diverged=int(r.get("diverged", 0)),
-                       # 只供實驗分析：自適應攻擊者實際用的縮放比例（伺服器的驗證不看它）
-                       attack_alpha=float(r["attack-alpha"]) if float(r.get("attack-alpha", -1)) >= 0 else None)
+            self._client(r).update(columns(r))
         self._flush()
         return agg
+
+    def on_train(self, replies: list[dict]) -> dict:
+        return self._record(replies, "train", ("train-loss",), aggregate_train, "n_train_clients", lambda r: dict(
+            num_train=int(r["num-examples"]), train_loss=float(r["train-loss"]),
+            epsilon=_opt(r, "epsilon"), dp_steps=_opt(r, "dp-steps", int), sample_rate=_opt(r, "sample-rate"),
+            local_mae_kmh=_opt(r, "local-mae-kmh"), diverged=int(r.get("diverged", 0)),
+            # 只供實驗分析：自適應攻擊者實際用的縮放比例（伺服器的驗證不看它）
+            attack_alpha=float(r["attack-alpha"]) if float(r.get("attack-alpha", -1)) >= 0 else None))
+
+    def on_eval(self, replies: list[dict]) -> dict:
+        need = ("eval-loss", "mae-kmh", "mse-kmh")
+        return self._record(replies, "evaluate", need, aggregate_eval, "n_eval_clients", lambda r: dict(
+            num_test=int(r["num-examples"]), eval_loss=float(r["eval-loss"]),
+            mae_kmh=float(r["mae-kmh"]), rmse_kmh=math.sqrt(float(r["mse-kmh"])),
+            naive_mae_kmh=_opt(r, "naive-mae-kmh"), ft_mae_kmh=_opt(r, "ft-mae-kmh"),
+            ft_epsilon=_opt(r, "ft-epsilon"), ft_diverged=_opt(r, "ft-diverged", int)))
 
     def on_security(self, rnd: int, stats: dict) -> None:
         """安全閘道的每輪統計：被拒絕（簽章不符）、被竄改（模擬中間人）、斷線的 VD 數。"""
@@ -178,24 +187,6 @@ class RunLogger:
         with (self.dir / "audit.jsonl").open("a", encoding="utf-8") as f:
             for e in entries:
                 f.write(json.dumps(e, ensure_ascii=False) + "\n")
-
-    def on_eval(self, replies: list[dict]) -> dict:
-        replies = self._complete(replies, ("round", "partition-id", "num-examples", "eval-loss", "mae-kmh",
-                                           "mse-kmh"), "evaluate")
-        agg = aggregate_eval(replies)
-        rnd = int(replies[0]["round"]) if replies else 0
-        self._check_count(rnd, len(replies), "evaluate")
-        self.rounds.setdefault(rnd, {"round": rnd}).update(agg, n_eval_clients=len(replies))
-        for r in replies:
-            row = self._client(r)
-            row.update(num_test=int(r["num-examples"]), eval_loss=float(r["eval-loss"]),
-                       mae_kmh=float(r["mae-kmh"]), rmse_kmh=math.sqrt(float(r["mse-kmh"])),
-                       naive_mae_kmh=float(r["naive-mae-kmh"]) if "naive-mae-kmh" in r else None,
-                       ft_mae_kmh=float(r["ft-mae-kmh"]) if "ft-mae-kmh" in r else None,
-                       ft_epsilon=float(r["ft-epsilon"]) if "ft-epsilon" in r else None,
-                       ft_diverged=int(r["ft-diverged"]) if "ft-diverged" in r else None)
-        self._flush()
-        return agg
 
     def _flush(self):
         _write_csv(self.dir / "metrics.csv", ROUND_FIELDS,

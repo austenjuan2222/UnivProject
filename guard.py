@@ -106,22 +106,32 @@ def verify_reply(c: RecordDict, rnd: int, vd_keys: dict, run: int = 0) -> bool:
     return bool(tag) and key is not None and verify_update(key, arrays, rnd, pid, tag, _meta(c), run)
 
 
+def _pid(m: Message) -> int:
+    return int(m.content["metrics"]["partition-id"])
+
+
+def _median_mad(v) -> tuple[float, float]:
+    """中位數，以及換算成標準差尺度的 MAD（1.4826 × 中位數絕對離差）。"""
+    med = float(np.median(v))
+    return med, float(np.median(np.abs(np.asarray(v) - med))) * 1.4826
+
+
+def _is_count(v, hi: float, lo: float = 0) -> bool:
+    """有限整數值而且在範圍內：之後會被 int() 或當加權，NaN／inf／小數會讓整輪當掉。"""
+    return isinstance(v, (int, float)) and math.isfinite(v) and float(v).is_integer() and lo <= v <= hi
+
+
+def _hex(x) -> str:
+    return x.hex() if isinstance(x, bytes) else str(x)
+
+
 def _this_round(msgs: list[Message], rnd: int) -> list[Message]:
     """指標自報的輪次要等於伺服器的輪次：簽章綁的是伺服器輪次，自報 round 錯了紀錄會寫進別輪（之前已檢查是有限整數）。"""
     return [m for m in msgs if m.content["metrics"].get("round", rnd) == rnd]
 
 
-def _majority_keyset(msgs: list[Message]) -> list[Message]:
-    """Flower 的 FedAvg 要求所有回覆的指標鍵完全相同，否則拋例外讓整次訓練中止：合法簽章多／少一個欄位就能做到。
-    只留多數回覆的鍵集合（假設誠實 VD 佔多數，和穩健聚合的前提一樣）。"""
-    sets = [frozenset(m.content["metrics"].keys()) for m in msgs]
-    if not sets:
-        return msgs
-    top = max(set(sets), key=sets.count)
-    return [m for m, k in zip(msgs, sets) if k == top]
-
-
-_COUNT_METRICS = {"round": 2**31, "diverged": 1, "ft-diverged": 1, "dp-steps": 2**53, "num-test": 2**31,
+# 會被 int() 或拿來加權的計數欄位與各自的上限（例如 diverged 只能 0／1）
+_COUNT_METRICS = {"round": 2**31, "diverged": 1, "ft-diverged": 1, "dp-steps": 2**31, "num-test": 2**31,
                   "num-jam": 2**31}
 
 
@@ -129,31 +139,17 @@ def _well_formed_metrics(c: RecordDict) -> bool:
     """編號與 num-examples（FedAvg 的加權）都要是正整數。"""
     try:
         m = c["metrics"]
-        raw = m["partition-id"], m["num-examples"], m.get("unit-weight", 1)
+        pid, n, weight = m["partition-id"], m["num-examples"], m.get("unit-weight", 1)
     except (KeyError, TypeError, AttributeError):
         return False
     # 要真的是 MetricRecord 裡的數字：ConfigRecord 的 "1.0" 字串 float() 過得了，之後 int() 卻會在驗簽前讓整輪當掉
-    if not isinstance(m, MetricRecord) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw):
+    # 每個指標都要是純量：HMAC 簽得了列表，紀錄時 float([0.5]) 會讓整輪當掉；train-loss 等的 NaN 照留（模型發散要記錄）
+    if not isinstance(m, MetricRecord) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
         return False
-    # 其餘指標（train-loss、mae-kmh…）也要是純量：HMAC 簽得了列表，紀錄時 float([0.5]) 會讓整輪當掉；NaN 照留（模型發散要記錄）
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
-        return False
-    # 之後會被 int() 或當加權的計數欄位：NaN／inf／小數會讓紀錄當掉或把平均變 NaN（各欄位自己的上限，例如 diverged 只能 0／1）
-    if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= hi)
-               for k, hi in _COUNT_METRICS.items()):
-        return False
-    pid, n = float(raw[0]), float(raw[1])
-    if raw[2] != 1:  # client-level DP 的等權平均：只能是 1
-        return False
-    # 紀錄程式會 int() 或拿來加權的欄位：NaN／inf 會讓 int() 丟例外、讓整輪當掉，非整數或負數也不合理
-    if not all(k not in m or (math.isfinite(m[k]) and float(m[k]).is_integer() and 0 <= m[k] <= 2**31)
-               for k in _INT_METRICS):
-        return False
-    # 絕對上限：只有兩三份更新時沒有中位數可比，自報天文數字的筆數也不能蓋過別人或讓加權總和溢位
-    return pid.is_integer() and pid >= 0 and n.is_integer() and 0 < n <= 2**31
-
-
-_INT_METRICS = ("round", "dp-steps", "diverged", "ft-diverged", "num-test", "num-jam")
+    # unit-weight 是 client-level DP 的等權平均，只能是 1；num-examples 的絕對上限：
+    # 只有兩三份更新時沒有中位數可比，自報天文數字的筆數也不能蓋過別人或讓加權總和溢位
+    return (weight == 1 and _is_count(pid, float("inf")) and _is_count(n, 2**31, 1)
+            and all(k not in m or _is_count(m[k], hi) for k, hi in _COUNT_METRICS.items()))
 
 
 def _majority_metric_keys(msgs: list, last: frozenset | None = None) -> tuple[list, frozenset | None]:
@@ -184,9 +180,7 @@ def _secagg_metrics_ok(c: RecordDict) -> bool:
     這些欄位都是非負整數（self-tag 是 48 位元雜湊），2^53 以內 float 也表示得精確。"""
     m = c["metrics"]
     # frac-bits 是唯一可以為負的（伺服器接受 -8～bits-2），其餘都是非負
-    return all(k not in m or (isinstance(m[k], (int, float)) and math.isfinite(m[k]) and float(m[k]).is_integer()
-                              and (-8 if k == "secagg-frac-bits" else 0) <= m[k] <= 2**53)
-               for k in _SECAGG_INT_METRICS)
+    return all(k not in m or _is_count(m[k], 2**53, -8 if k == "secagg-frac-bits" else 0) for k in _SECAGG_INT_METRICS)
 
 
 def _well_formed(c: RecordDict, kinds_ok: frozenset = frozenset("f")) -> bool:
@@ -282,10 +276,8 @@ class CollusionFilter:
         means = {p: self.total[p] / self.count[p] for p in self.total if self.count[p] >= self.min_rounds}
         if len(means) < 3:
             return set()
-        v = np.array(list(means.values()))
-        med = float(np.median(v))
-        mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9
-        return {p for p, s in means.items() if s > med + self.z * mad}
+        med, mad = _median_mad(list(means.values()))
+        return {p for p, s in means.items() if s > med + self.z * (mad + 1e-9)}
 
 
 HISTORY = 32  # 跨輪記憶只看最近 32 輪：記憶體有上限，也不讓長期表現好的 VD 存下大量額度再連續作怪
@@ -330,6 +322,9 @@ class ValidationFilter:
         self._strikes: dict = {}
         self._round = 0
 
+    def _remember(self, vd, suspicion: float) -> None:
+        self.history.setdefault(vd, deque(maxlen=HISTORY)).append(suspicion)
+
     def _update_bans(self):
         """分組＋記憶：看過至少 8 輪、平均可疑程度超過 memory，而且在所有 VD 的平均裡也明顯突出（中位數 + z × MAD）
         才排除；只看絕對門檻時，誠實 VD 碰巧常和攻擊者同組也會被永久排除。排除 16 輪後清掉紀錄重新觀察，
@@ -342,11 +337,10 @@ class ValidationFilter:
         means = {vd: float(np.mean(h)) for vd, h in self.history.items() if len(h) >= 8 and vd not in self.banned}
         if len(means) < self.min_updates:
             return
-        m = np.array(list(means.values()))  # 比較基準只用看滿 8 輪的 VD
+        med, mad = _median_mad(list(means.values()))  # 比較基準只用看滿 8 輪的 VD
         means |= {vd: float(np.mean(h)) for vd, h in self.history.items()
                   if vd in self._strikes and 3 <= len(h) < 8 and vd not in self.banned}
-        med = float(np.median(m))
-        limit = max(self.memory, med + self.z * float(np.median(np.abs(m - med))) * 1.4826)
+        limit = max(self.memory, med + self.z * mad)
         for vd, mu in means.items():
             if mu <= limit and vd in self._strikes and len(self.history[vd]) >= 8:
                 del self._strikes[vd]  # 回來後乾淨地過了 8 輪：之前的紀錄不再加重
@@ -373,14 +367,14 @@ class ValidationFilter:
                 n_of = Counter(ids[p] for p in updates)
                 out_pre = {p for p in updates if n_of[ids[p]] > 1 or ids[p] in self.banned}
                 for vd in {ids[p] for p in out_pre if n_of[ids[p]] > 1}:
-                    self.history.setdefault(vd, deque(maxlen=HISTORY)).append(self.z)
+                    self._remember(vd, self.z)
             # 參數名稱與形狀是公開資訊，分組前就個別擋掉格式不對的，免得整組變 nan、連坐誠實 VD
             shape = {p: tuple((k, np.shape(v)) for k, v in sorted(a.items())) for p, a in updates.items()}
             common = Counter(shape.values()).most_common(1)[0][0] if shape else None
             odd = {p for p in updates if shape[p] != common and p not in out_pre}
             if self.memory > 0:
                 for p in odd:
-                    self.history.setdefault(ids[p], deque(maxlen=HISTORY)).append(self.z)
+                    self._remember(ids[p], self.z)
             out_pre |= odd
             updates = {p: a for p, a in updates.items() if p not in out_pre}
         if self.group > 1 and len(updates) >= 2 * self.group:
@@ -399,20 +393,19 @@ class ValidationFilter:
                 gs[g] = self._score(avg) if avg is not None else float("nan")
             self.last_scores = {m: gs[g] for g, members in enumerate(groups) for m in members}
             if self.memory > 0:
-                v = np.array([s for s in gs.values() if np.isfinite(s)])
-                med = float(np.median(v)) if len(v) else 0.0
-                mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9 if len(v) else 1.0
+                v = [s for s in gs.values() if np.isfinite(s)]
+                med, mad = _median_mad(v) if v else (0.0, 1.0)
+                mad += 1e-9 if v else 0.0
                 for g, members in enumerate(groups):
                     # 組分數算不出來（例如有人交了讓模型輸出變 nan 的權重）也記最可疑：作怪的那台每輪都在這種組裡，
                     # 會被相對離群的規則單獨挑出來；誠實 VD 只是偶爾同組，平均不會突出
                     zp = min(max((gs[g] - med) / mad, 0.0), self.z) if np.isfinite(gs[g]) else self.z
                     for m in members:
-                        self.history.setdefault(ids[m], deque(maxlen=HISTORY)).append(zp)
+                        self._remember(ids[m], zp)
             return out_pre | {m for g in self._outliers(gs) for m in groups[g]}
-        if self.group > 1:  # 太少份不夠分組，退回個別檢查（不記跨輪歷史）；已排除、重複、格式不對的照樣拒絕
-            self.last_scores = {p: self._score(a) for p, a in updates.items()}
-            return out_pre | self._outliers(self.last_scores)
         self.last_scores = {p: self._score(a) for p, a in updates.items()}
+        if self.group > 1:  # 太少份不夠分組，退回個別檢查（不記跨輪歷史）；已排除、重複、格式不對的照樣拒絕
+            return out_pre | self._outliers(self.last_scores)
         if self.contrast > 0:
             self.last_free = {p: s[1] for p, s in self.last_scores.items()}
             self.last_scores = {p: s[0] for p, s in self.last_scores.items()}
@@ -433,19 +426,19 @@ class ValidationFilter:
 
     def _outliers(self, scores: dict, ids: dict | None = None) -> set:
         bad = {p for p, s in scores.items() if not np.isfinite(s)}
-        v = np.array([s for p, s in scores.items() if p not in bad])
+        v = [s for p, s in scores.items() if p not in bad]
         if len(v) < self.min_updates:  # 太少份無法判斷誰是離群值，只拒絕壞掉的
             return bad
-        med = float(np.median(v))
-        mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9
+        med, mad = _median_mad(v)
+        mad += 1e-9
         limit = med + max(self.z * mad, self.margin * abs(med))
         out = bad | {p for p, s in scores.items() if p not in bad and s > limit}
         if self.contrast > 0:
             fv = np.array([self.last_free.get(p, np.nan) for p in scores])
             fv = fv[np.isfinite(fv)]
-            fmed = float(np.median(fv)) if len(fv) else 0.0
+            fmed, fmad = _median_mad(fv) if len(fv) else (0.0, 1.0)
             # MAD 下限：順暢誤差幾乎一樣時，不能把一點點差距放大成很多個 MAD
-            fmad = max(float(np.median(np.abs(fv - fmed))) * 1.4826, 1e-3 * abs(fmed), 1e-9) if len(fv) else 1.0
+            fmad = max(fmad, 1e-3 * abs(fmed), 1e-9)
             # 順暢分數算不出來（模型在高車速輸入上壞掉）也算壞掉；參考資料沒塞車樣本時大家都是 nan，就不用這個訊號
             if len(fv):
                 bad = bad | {p for p in scores if not np.isfinite(self.last_free.get(p, np.nan))}
@@ -463,17 +456,13 @@ class ValidationFilter:
                 zp = self.z if p in bad else min(max((s - med) / mad, 0.0), self.z)
                 now[ids[p]] = max(now.get(ids[p], 0.0), zp)
             for vd, zp in now.items():
-                self.history.setdefault(vd, deque(maxlen=HISTORY)).append(zp)
+                self._remember(vd, zp)
             out |= {p for p in scores
                     if len(self.history[ids[p]]) >= 3 and np.mean(self.history[ids[p]]) > self.memory}
             # 同一個 VD 編號這輪送了不只一份：視為異常，全部拒絕（歷史照樣記最可疑的那份）
             dup = {vd for vd in now if sum(ids[p] == vd for p in scores) > 1}
             out |= {p for p in scores if ids[p] in dup}
         return out
-
-
-def _hex(x) -> str:
-    return x.hex() if isinstance(x, bytes) else str(x)
 
 
 def secure_average(contents: list[RecordDict], expected: int, revealed: dict | None = None,
@@ -591,37 +580,43 @@ class GuardedStrategy(Strategy):
             msgs = self._advertise(server_round, msgs)
         return self._sign(msgs, arrays, server_round)
 
+    def _nbrs(self, pid: int, rnd: int) -> list[int]:
+        return neighbors(pid, self.secure_agg_clients, self.secagg_k, rnd, self._run_id())
+
+    def _holders(self, pid: int, rnd: int) -> list[int]:
+        return share_holders(pid, self.secure_agg_clients, self.secagg_k, rnd, self._run_id())
+
+    def _query(self, asks: Iterable[tuple[int, RecordDict]]) -> list[Message]:
+        """送出 (節點, 內容) 查詢並收回所有回覆。"""
+        return list(self._grid.send_and_receive(
+            [Message(content=c, message_type="query", dst_node_id=node) for node, c in asks], timeout=120))
+
     def _advertise(self, rnd: int, messages) -> list[Message]:
         """公告回合：收集每台 VD 這輪的臨時公鑰、給別台的 MAC、臨時私鑰的加密份，再把公鑰和 MAC 附進各自的訓練訊息。"""
         messages, n = list(messages), self.secure_agg_clients
         q = RecordDict({"secagg": ConfigRecord({"round": int(rnd), "phase": "advertise"})})
         self._epubs, self._eshares, macs, pid_of = {}, {}, {}, {}
-        for r in self._grid.send_and_receive(
-                [Message(content=q, message_type="query", dst_node_id=m.metadata.dst_node_id) for m in messages],
-                timeout=120):
+        for r in self._query((m.metadata.dst_node_id, q) for m in messages):
             try:
                 c = r.content["secagg"]
-                if not all(isinstance(x, bytes) for x in [c["epub"], *c["epub-macs"], *c["eshares"]]):
-                    continue  # 只收二進位（之後要 bytes.fromhex 轉回去，字串可能不是合法十六進位）
-                if len(c["epub"]) != 32 or len(c["epub-macs"]) != n or len(c["eshares"]) != n \
-                        or any(len(x) not in (0, MAC_LEN) for x in c["epub-macs"]) \
-                        or any(len(x) not in (0, SHARE_CT_LEN) for x in c["eshares"]):
-                    continue  # 長度固定：超大的格子會讓伺服器存下並轉發給所有人（資源耗盡）
-                pid, epub = int(c["pid"]), _hex(c["epub"])
-                m0, e0 = [_hex(x) for x in c["epub-macs"]], [_hex(x) for x in c["eshares"]]
+                pid, epub, m0, e0 = int(c["pid"]), c["epub"], list(c["epub-macs"]), list(c["eshares"])
+                # 只收二進位、固定長度：超大的格子會讓伺服器存下並轉發給所有人（資源耗盡）
+                if not all(isinstance(x, bytes) for x in [epub, *m0, *e0]) or len(epub) != 32 \
+                        or len(m0) != n or len(e0) != n \
+                        or any(len(x) not in (0, MAC_LEN) for x in m0) or any(len(x) not in (0, SHARE_CT_LEN) for x in e0):
+                    continue
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):  # int(inf) 丟 OverflowError
                 continue
             if self.verify_updates and pid not in self.vd_keys:
                 continue  # 金鑰到期或撤銷：上傳反正會被拒，列進名單只會每輪被當成斷線、白做復原
             node = r.metadata.src_node_id
-            if self._node_of_pid.get(pid, node) != node or self._pid_of_node.get(node, pid) != pid:
+            if not self._bound(pid, node):
                 continue  # 編號已綁別的節點（或這個節點已綁別的編號）：冒用者搶先公告會讓真的 VD 這輪拿不到公鑰
-            if 0 <= pid < n and pid not in pid_of.values() and len(m0) == n and len(e0) == n \
-                    and re.fullmatch(r"[0-9a-f]{64}", epub) \
-                    and {j for j, e in enumerate(e0) if e} == set(share_holders(pid, n, self.secagg_k, rnd, self._run_id())) \
-                    and {j for j, x in enumerate(m0) if x} == set(neighbors(pid, n, self.secagg_k, rnd, self._run_id())):
-                self._epubs[pid], macs[pid], pid_of[r.metadata.src_node_id] = epub, m0, pid
-                self._eshares[pid] = {j: e for j, e in enumerate(e0) if e}
+            if 0 <= pid < n and pid not in pid_of.values() \
+                    and {j for j, e in enumerate(e0) if e} == set(self._holders(pid, rnd)) \
+                    and {j for j, x in enumerate(m0) if x} == set(self._nbrs(pid, rnd)):
+                self._epubs[pid], macs[pid], pid_of[node] = epub.hex(), m0, pid
+                self._eshares[pid] = {j: e.hex() for j, e in enumerate(e0) if e}
         # 只在公告過的 VD 之間遮罩：沒公告的 VD 收不到公鑰（會拒絕遮罩），這輪當作不在場；
         # 每台 VD 自己檢查在場的持有者夠不夠門檻（伺服器謊稱別人沒公告來削弱它時會拒絕）
         # 先剔除在場持有者不夠門檻的 VD（反覆到穩定）：它反正會拒絕遮罩，留著會讓整輪的份湊不滿
@@ -636,10 +631,10 @@ class GuardedStrategy(Strategy):
                 out.append(m)
                 continue
             content = RecordDict(dict(m.content.items()))  # 同一輪的訊息共用 RecordDict，每台要自己的一份
-            nb = set(neighbors(pid, n, self.secagg_k, rnd, self._run_id())) & adv  # 只轉交在場鄰居的公鑰
+            nb = set(self._nbrs(pid, rnd)) & adv  # 只轉交在場鄰居的公鑰
             content["secagg-eph"] = ConfigRecord({
                 "epubs": [bytes.fromhex(self._epubs[i]) if i in nb or i == pid else b"" for i in range(n)],
-                "macs": [bytes.fromhex(macs[i][pid]) if i in nb else b"" for i in range(n)],
+                "macs": [macs[i][pid] if i in nb else b"" for i in range(n)],
                 "present": sorted(adv)})  # VD 核對公鑰和名單一致，並把名單綁進一致性證明
             m.content = content
             out.append(m)
@@ -653,6 +648,10 @@ class GuardedStrategy(Strategy):
         self.vd_keys.pop(pid, None)
         # 只放開「編號 → 節點」（重新配發金鑰後可由新節點綁定）；被撤銷的節點仍綁在這個已無金鑰的編號上，不能改用別的編號
         self._node_of_pid.pop(pid, None)
+
+    def _bound(self, pid: int, node: int) -> bool:
+        """編號和節點沒有各自綁到別人（還沒綁過的算符合）。"""
+        return self._node_of_pid.get(pid, node) == node and self._pid_of_node.get(node, pid) == pid
 
     def _expire_keys(self) -> None:
         """金鑰有效期限每輪檢查：執行中到期的 VD 金鑰從這輪起移除（和撤銷一樣），不必等伺服器重開。"""
@@ -678,7 +677,7 @@ class GuardedStrategy(Strategy):
         stats["n_dropped"] = len(replies) - len(ok_replies)
         audit = stats.pop("audit")
         if self.verify_updates:
-            claims = [(i, int(m.content["metrics"]["partition-id"]), m.metadata.src_node_id)
+            claims = [(i, _pid(m), m.metadata.src_node_id)
                       for i, m in enumerate(ok_replies) if keep[i]]
             nodes_of: dict = {}
             first: dict = {}  # 每個節點每輪只算第一份；同一節點多送的不聚合（避免同一份更新被算兩次）
@@ -698,46 +697,42 @@ class GuardedStrategy(Strategy):
                 else:
                     self._node_of_pid[pid], self._pid_of_node[node] = node, pid
         kept = [m for m, k in zip(ok_replies, keep) if k]
+
+        def keep_only(good: list) -> list:
+            stats["n_rejected"] += len(kept) - len(good)
+            return good
         if kept and self._global:
             # 可用性：合法金鑰送來的 NaN／inf 或形狀不符的更新會讓全域模型變 NaN 或聚合當掉，一律不聚合
             deltas = {id(m): update_delta(arrays_of(m.content["arrays"]), self._global) for m in kept}
-            stats["n_rejected"] += sum(d is None for d in deltas.values())
-            kept = [m for m in kept if deltas[id(m)] is not None]
-        before = len(kept)
+            kept = keep_only([m for m in kept if deltas[id(m)] is not None])
         # 內層平均用的權重欄位一定要有：過半回覆都漏掉時，多數決會留下它們，加權時整輪當掉
         key = getattr(getattr(self.inner, "strategy", self.inner), "weighted_by_key", "num-examples")
-        kept = [m for m in kept if key in m.content["metrics"]]
-        kept, self._metric_keys["train"] = _majority_metric_keys(kept, self._metric_keys.get("train"))
-        stats["n_rejected"] += before - len(kept)
+        same_keys, self._metric_keys["train"] = _majority_metric_keys(
+            [m for m in kept if key in m.content["metrics"]], self._metric_keys.get("train"))
+        kept = keep_only(same_keys)
         if len(kept) >= 3:
             # 自報的資料筆數超過這輪中位數 10 倍：FedAvg 下等於一台 VD 蓋過其他所有人
             n = {id(m): float(m.content["metrics"]["num-examples"]) for m in kept}
             cap = 10 * float(np.median(list(n.values())))
-            stats["n_rejected"] += sum(v > cap for v in n.values())
-            kept = [m for m in kept if n[id(m)] <= cap]
+            kept = keep_only([m for m in kept if n[id(m)] <= cap])
         if self.collusion_filter is not None and kept:
-            pid = {id(m): int(m.content["metrics"]["partition-id"]) for m in kept}
-            flagged = self.collusion_filter.update({pid[id(m)]: deltas[id(m)] for m in kept})
-            kept = [m for m in kept if pid[id(m)] not in flagged]
+            flagged = self.collusion_filter.update({_pid(m): deltas[id(m)] for m in kept})
+            kept = [m for m in kept if _pid(m) not in flagged]
             stats["flagged"] = ";".join(str(p) for p in sorted(flagged))
         if self.validation_filter is not None and kept:
             # 內容完全相同的重複訊息（例如網路上被重送一份）只留一份，避免被當成「同一編號送兩份」而連帶拒絕誠實 VD
-            seen, uniq = set(), []
+            uniq: dict = {}
             for m in kept:
-                pid_m = int(m.content["metrics"]["partition-id"])
-                d = update_digest(arrays_of(m.content["arrays"]), server_round, pid_m)
-                if (pid_m, d) not in seen:
-                    seen.add((pid_m, d))
-                    uniq.append(m)
-            kept = uniq
+                uniq.setdefault((_pid(m), update_digest(arrays_of(m.content["arrays"]), server_round, _pid(m))), m)
+            kept = list(uniq.values())
             # 以每份訊息為單位評分（不用 VD 自報的編號當鍵），同一編號送兩份也會各自被檢查
             invalid = self.validation_filter.screen({i: arrays_of(m.content["arrays"]) for i, m in enumerate(kept)},
-                                                    {i: int(m.content["metrics"]["partition-id"]) for i, m in enumerate(kept)})
+                                                    {i: _pid(m) for i, m in enumerate(kept)})
             stats["val_rejected"] = (f"#{len(invalid)}" if self.validation_filter.secret  # 整組被拒，列編號就洩漏分組
-                                     else ";".join(sorted(str(int(kept[i].content["metrics"]["partition-id"]))
+                                     else ";".join(sorted(str(_pid(kept[i]))
                                                           for i in invalid)))
             if not self.validation_filter.secret:  # 分組分數連同編號寫出去就能還原分組
-                self.validation_scores.append((server_round, [(int(kept[i].content["metrics"]["partition-id"]), v)
+                self.validation_scores.append((server_round, [(_pid(kept[i]), v)
                                                           for i, v in self.validation_filter.last_scores.items()]))
             kept = [m for i, m in enumerate(kept) if i not in invalid]
         if self.norm_cap and self._global:
@@ -755,34 +750,26 @@ class GuardedStrategy(Strategy):
                     m.content["arrays"] = array_record(
                         {k: (self._global[k] + s * (local[k] - self._global[k])).astype(np.float32) for k in local})
                     stats["n_clipped"] += 1
-            stats["clipped"] = ";".join(sorted(str(int(m.content["metrics"]["partition-id"]))
+            stats["clipped"] = ";".join(sorted(str(_pid(m))
                                                for m in kept if norms[id(m)] > limit))
-        same_keys = _majority_keyset(_this_round(kept, server_round))
-        stats["n_rejected"] += len(kept) - len(same_keys)
-        kept = same_keys
+        kept = keep_only(_this_round(kept, server_round))
         if hasattr(self.inner, "clipping_norm") and self._global:
             # Flower 裁剪算 C／範數（同樣的 float32 算法）：送回原封不動的全域模型、或平方後下溢的差值，會除以零讓整輪中止
-            nz = [m for m in kept if get_norm([m.content["arrays"][k].numpy() - self._global[k] for k in self._global]) > 0]
-            stats["n_rejected"] += len(kept) - len(nz)
-            kept = nz
+            kept = keep_only([m for m in kept if get_norm(
+                [m.content["arrays"][k].numpy() - self._global[k] for k in self._global]) > 0])
         if self.secure_agg_clients:
-            ok = [m for m in kept if _secagg_metrics_ok(m.content)]
-            stats["n_rejected"] += len(kept) - len(ok)  # 和 HMAC 不符一樣算被拒絕（復原規則會依此決定能不能交出種子）
-            kept = ok
+            # 和 HMAC 不符一樣算被拒絕（復原規則會依此決定能不能交出種子）
+            kept = keep_only([m for m in kept if _secagg_metrics_ok(m.content)])
         if self.secure_agg_clients and self.secagg_shamir:
             # 沒附完整份數的 VD 在復原時無法替它還原自我遮罩，當成被拒絕（雙重遮罩下等於斷線）
-            def ids(m):
-                pid = int(m.content["metrics"]["partition-id"])
-                return {str(j) for j in share_holders(pid, self.secure_agg_clients, self.secagg_k, server_round,
-                                                         self._run_id()) if j in self._epubs}
-            good = {id(m) for m in kept if id(m) in shares_of and set(shares_of[id(m)].keys()) == ids(m)
-                    and all(isinstance(v, bytes) and len(v) == SHARE_CT_LEN for v in shares_of[id(m)].values())}
-            stats["n_rejected"] += len(kept) - len(good)
-            kept = [m for m in kept if id(m) in good]
-            self._shares = {int(m.content["metrics"]["partition-id"]): {int(j): v.hex()
-                                                                        for j, v in shares_of[id(m)].items()} for m in kept}
-            self._self_hash = {int(m.content["metrics"]["partition-id"]):
-                               int(float(m.content["metrics"].get("secagg-self-tag", -1))) for m in kept}
+            def complete(m) -> bool:
+                sh = shares_of.get(id(m), {})
+                return (set(sh.keys()) == {str(j) for j in self._holders(_pid(m), server_round) if j in self._epubs}
+                        and id(m) in shares_of
+                        and all(isinstance(v, bytes) and len(v) == SHARE_CT_LEN for v in sh.values()))
+            kept = keep_only([m for m in kept if complete(m)])
+            self._shares = {_pid(m): {int(j): v.hex() for j, v in shares_of[id(m)].items()} for m in kept}
+            self._self_hash = {_pid(m): int(float(m.content["metrics"].get("secagg-self-tag", -1))) for m in kept}
         if self.on_audit and self.verify_updates:
             # 所有檢查跑完才寫：HMAC 對、但被格式／筆數／串通／驗證檢查擋掉的，也要記成沒採用
             final = {id(m) for m in kept}
@@ -804,11 +791,10 @@ class GuardedStrategy(Strategy):
             ok_to_reveal = self.secagg_self_mask or not rejected
             # VD 和伺服器的雙重遮罩設定不一致時，扣遮罩會默默算錯：整輪放棄
             # VD 數（num-partitions）也要一致：不一致時成對遮罩對不上、定點範圍也可能溢位
-            same = all(bool(float(m.content["metrics"].get("secagg-self-mask", 0))) == self.secagg_self_mask
-                       and int(float(m.content["metrics"].get("secagg-num-vd", -1))) == self.secure_agg_clients
-                       and (int(float(m.content["metrics"].get("secagg-bits", -1))),
-                            int(float(m.content["metrics"].get("secagg-frac-bits", -99)))) == self.secagg_ring
-                       for m in kept)
+            want = {"secagg-num-vd": self.secure_agg_clients,
+                    "secagg-bits": self.secagg_ring[0], "secagg-frac-bits": self.secagg_ring[1]}
+            same = all(bool(m.content["metrics"].get("secagg-self-mask", 0)) == self.secagg_self_mask
+                       and all(m.content["metrics"].get(k) == v for k, v in want.items()) for m in kept)
             revealed = self._recover(server_round, kept) if need and ok_to_reveal and same else None
             stats["secagg_recovered"] = int(revealed is not None and len(kept) < self.secure_agg_clients)
             arrays = (None if not same or (self.secagg_self_mask and revealed is None)
@@ -834,10 +820,6 @@ class GuardedStrategy(Strategy):
             self.inner.num_sampled_clients = sum(w) / max(w)
         return self.inner.aggregate_train(server_round, kept)
 
-    def _seal_pair(self, pid: int):
-        spriv, pubs = self.secagg_keys
-        return spriv, pubs[pid]
-
     def _run_id(self) -> int:
         return int(getattr(getattr(self._grid, "run", None), "run_id", 0))
 
@@ -849,42 +831,46 @@ class GuardedStrategy(Strategy):
 
     def _consist(self, rnd: int, dropped: list, alive: dict) -> dict:
         """一致性回合：每台替收到的名單向別台做 MAC，伺服器只負責轉交（改不了、偽造不了）。"""
-        macs = {}
-        q0 = RecordDict({"secagg": ConfigRecord({**self._ask(rnd, dropped), "phase": "consist"})})
-        for r in self._grid.send_and_receive(
-                [Message(content=q0, message_type="query", dst_node_id=n) for n in alive.values()], timeout=120):
+        macs, q = {}, RecordDict({"secagg": ConfigRecord({**self._ask(rnd, dropped), "phase": "consist"})})
+        for r in self._query((node, q) for node in alive.values()):
             try:
-                pid0 = int(r.content["secagg"]["pid"])
-                raw = list(r.content["secagg"]["macs"])
-                if not all(isinstance(x, bytes) and len(x) in (0, MAC_LEN) for x in raw):
-                    continue  # 只收二進位、固定長度
-                m0 = [_hex(x) for x in raw]
+                pid, row = int(r.content["secagg"]["pid"]), list(r.content["secagg"]["macs"])
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 continue  # 沒回或回錯：少一份證明，門檻由 VD 自己檢查
-            if alive.get(pid0) == r.metadata.src_node_id and len(m0) == self.secure_agg_clients:
-                macs[pid0] = m0
+            if (alive.get(pid) == r.metadata.src_node_id and len(row) == self.secure_agg_clients
+                    and all(isinstance(x, bytes) and len(x) in (0, MAC_LEN) for x in row)):  # 只收二進位、固定長度
+                macs[pid] = row
         return macs
 
-    def _recover_query(self, rnd: int, dropped: list, owners: list, macs: dict):
+    def _recover_query(self, rnd: int, dropped: list, owners: list, macs: dict) -> Callable[[int], RecordDict]:
+        """回傳「VD j → 給它的復原請求」；秘密分享時只附上別人要給它的那些密文，加上別人替名單做的證明。"""
         ask = self._ask(rnd, dropped)
 
-        def query(j):
+        def query(j: int) -> RecordDict:
             c = dict(ask)
-            if self.secagg_shamir:  # 每台只拿到「別人要給它」的那份密文，加上別人替名單做的證明
-                mine = [i for i in owners if j in self._shares[i]]  # 只有 j 持有份的那些
-                c["share-owners"] = mine
-                c["share-cts"] = [self._shares[i][j] for i in mine]
-                emine = [d for d in dropped if j in self._eshares[d]]  # 斷線 VD 的臨時私鑰份
-                c["eshare-owners"] = emine
-                c["eshare-cts"] = [self._eshares[d][j] for d in emine]
-                frm = sorted(i for i in macs if i != j)
-                c["attest-from"], c["attest-macs"] = frm, [bytes.fromhex(macs[i][j]) for i in frm]
+            if self.secagg_shamir:
+                for kind, whose, held in ("share", owners, self._shares), ("eshare", dropped, self._eshares):
+                    c[f"{kind}-owners"] = [i for i in whose if j in held[i]]
+                    c[f"{kind}-cts"] = [held[i][j] for i in c[f"{kind}-owners"]]
+                c["attest-from"] = sorted(i for i in macs if i != j)
+                c["attest-macs"] = [macs[i][j] for i in c["attest-from"]]
             return RecordDict({"secagg": ConfigRecord(c)})
         return query
 
+    def _open_handed(self, c, kind: str, pid: int, want: list, rnd: int) -> dict | None:
+        """解開一台 VD 交出的份；擁有者要剛好是 want（先核對名單再解密，不替多送的份做白工）。"""
+        try:
+            owners, cts = [int(i) for i in c[f"{kind}-owners"]], [str(x) for x in c[f"{kind}s"]]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if len(owners) != len(cts) or sorted(owners) != want:
+            return None
+        spriv, pubs = self.secagg_keys
+        return open_shares(dict(zip(owners, cts)), pid, spriv, pubs[pid], rnd, self._run_id(), kind=kind)
+
     def _recover(self, rnd: int, kept: list[Message]) -> dict | None:
         """向還在線的 VD 要它們和斷線 VD 之間的成對種子；任何一台沒回應就放棄（回傳 None）。"""
-        alive = {int(m.content["metrics"]["partition-id"]): m.metadata.src_node_id for m in kept}
+        alive = {_pid(m): m.metadata.src_node_id for m in kept}
         everyone = set(self._epubs) if self.secagg_shamir and self._epubs else set(range(self.secure_agg_clients))
         if not set(alive) <= everyone:
             return None  # 沒公告的 VD 不該有遮罩過的上傳
@@ -896,9 +882,7 @@ class GuardedStrategy(Strategy):
             return None  # 斷線 VD 沒公告過臨時金鑰（不該發生：沒公告的 VD 收不到可遮罩的訓練訊息）
         macs = self._consist(rnd, dropped, alive) if self.secagg_shamir else {}
         query = self._recover_query(rnd, dropped, owners, macs)
-        replies = list(self._grid.send_and_receive(
-            [Message(content=query(pid), message_type="query", dst_node_id=n) for pid, n in alive.items()],
-            timeout=120))
+        replies = self._query((node, query(pid)) for pid, node in alive.items())
         pid_of = {node: pid for pid, node in alive.items()}
         revealed, shares, eshares = {}, {i: {} for i in owners}, {d: {} for d in dropped}
         for r in replies:
@@ -925,34 +909,15 @@ class GuardedStrategy(Strategy):
             elif not all(re.fullmatch(r"[0-9a-f]{64}", x) for x in seeds):
                 return None
             if self.secagg_shamir:
-                try:
-                    got_owners = [int(i) for i in c["share-owners"]]
-                    sealed_list = [str(x) for x in c["shares"]]
-                    if len(sealed_list) != len(got_owners):
+                for kind, holding, held_cts, into in (("share", owners, self._shares, shares),
+                                                      ("eshare", dropped, self._eshares, eshares)):
+                    opened = self._open_handed(c, kind, pid, [i for i in holding if pid in held_cts[i]], rnd)
+                    if opened is None:
                         return None
-                    sealed = dict(zip(got_owners, sealed_list))
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    return None
-                if sorted(got_owners) != [i for i in owners if pid in self._shares[i]]:
-                    return None  # 先核對名單再解密，不替多送的份做白工
-                opened = open_shares(sealed, pid, *self._seal_pair(pid), rnd, self._run_id())
-                if opened is None:
-                    return None
-                for i, y in opened.items():
-                    shares[i][pid] = y
-                try:
-                    eo, el = [int(i) for i in c["eshare-owners"]], [str(x) for x in c["eshares"]]
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    return None
-                eopened = (open_shares(dict(zip(eo, el)), pid, *self._seal_pair(pid), rnd, self._run_id(), kind="eshare")
-                           if len(eo) == len(el) and sorted(eo) == [d for d in dropped if pid in self._eshares[d]]
-                           else None)
-                if eopened is None:
-                    return None
-                for d, y in eopened.items():
-                    eshares[d][pid] = y
+                    for i, y in opened.items():
+                        into[i][pid] = y
             elif self.secagg_self_mask:  # 雙重遮罩：每台在線 VD 都要交出自己的自我遮罩種子
-                own = (open_seeds({pid: c["self"]}, pid, *self._seal_pair(pid), rnd, self._run_id())
+                own = (open_seeds({pid: c["self"]}, pid, spriv, pubs[pid], rnd, self._run_id())
                        if "self" in c and self.secagg_keys is not None else None)
                 if own is None:
                     return None
@@ -972,7 +937,7 @@ class GuardedStrategy(Strategy):
                 if ek is None or ek.public_key().public_bytes_raw().hex() != self._epubs.get(d):
                     return None  # 有人交了錯的份：和它公告的公鑰對不上
                 for i in owners:
-                    if d not in neighbors(i, self.secure_agg_clients, self.secagg_k, rnd, self._run_id()):
+                    if d not in self._nbrs(i, rnd):
                         continue  # 不是鄰居就沒有成對遮罩
                     pub = X25519PublicKey.from_public_bytes(bytes.fromhex(self._epubs[i]))
                     revealed.setdefault(i, {})[d] = pair_seed(ek, pub, d, i, rnd, self._run_id()).hex()
@@ -1005,8 +970,7 @@ class GuardedStrategy(Strategy):
                 node = m.metadata.src_node_id
                 if not verify_reply(m.content, server_round, self.vd_keys, self._run_id()) or node in seen:
                     continue
-                pid = int(m.content["metrics"]["partition-id"])
-                if self._node_of_pid.get(pid, node) == node and self._pid_of_node.get(node, pid) == pid:
+                if self._bound(_pid(m), node):
                     seen.add(node)
                     good.append(m)
             ok = good
