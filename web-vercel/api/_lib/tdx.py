@@ -5,10 +5,10 @@
 """
 from __future__ import annotations
 
-import gzip
 import json
 import urllib.parse
 import urllib.request
+import zlib
 
 BASE = "https://tdx.transportdata.tw"
 TOKEN_URL = BASE + "/auth/realms/TDXConnect/protocol/openid-connect/token"
@@ -25,7 +25,12 @@ def http(url: str, data: bytes | None = None, headers: dict | None = None, timeo
         gz = r.headers.get("Content-Encoding") == "gzip"
     if len(body) > MAX_BYTES:
         raise ValueError("TDX 回應過大")
-    return gzip.decompress(body) if gz else body
+    if gz:  # 解壓後也不能超過上限（防壓縮炸彈）
+        d = zlib.decompressobj(31)
+        body = d.decompress(body, MAX_BYTES)
+        if d.unconsumed_tail:
+            raise ValueError("TDX 回應解壓後過大")
+    return body
 
 
 def token(client_id: str, secret: str, fetch=http) -> str:

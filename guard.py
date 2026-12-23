@@ -50,7 +50,7 @@ def npy_header(data: bytes) -> tuple[tuple, np.dtype] | None:
             return None
         read = np.lib.format.read_array_header_1_0 if major == 1 else np.lib.format.read_array_header_2_0
         shape, fortran, dtype = read(f)
-    except ValueError:
+    except Exception:  # noqa: BLE001 - 標頭是傳送方寫的 Python 字面值：NUL、極深的巢狀、怪鍵會丟 TokenError／MemoryError／TypeError
         return None
     # 負的維度、int64 乘積溢位都會讓長度看似相符，接著 np.load 丟例外；用 Python 整數相乘不會溢位
     # 只收數值型別：字串、結構型別形狀對也轉不成 float，聚合或評分時丟例外讓整輪當掉
