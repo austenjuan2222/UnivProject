@@ -13,18 +13,17 @@
 """
 from __future__ import annotations
 
-import argparse
-import csv
 import sys
+from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from data import calendar_features, client_info, load_client_arrays, make_windows, read_vd_csv  # noqa: E402
+from evalkit import add_options, flat, load_all, parser, train_global, write_rows  # noqa: E402
+from data import calendar_features, client_info, make_windows, read_vd_csv  # noqa: E402
 from edge_numpy import B0, W0, dp_step, dp_train, per_sample_grads  # noqa: E402
-from mec_sim import flat  # noqa: E402
 
 LB, LR, BATCH = 12, 0.2, 64
 BIG = 1e9  # 等於不裁剪
@@ -70,11 +69,11 @@ def incident_direction(g: dict, A, B, clip: float) -> np.ndarray:
 
 def _job(a):
     data_dir, n_vd, rounds, seed, pids, trials = a
-    from edge_mcu_qemu import train_global
-    g, _ = train_global(data_dir, n_vd, rounds, seed)
+    data = load_all(data_dir, n_vd)
+    g = train_global(data, rounds, seed)
     rows = []
     for pid in pids:
-        d = load_client_arrays(data_dir, pid, n_vd, LB, 0.8, 1, "tod", False)
+        d = data[pid]
         df = read_vd_csv(Path(data_dir) / client_info(data_dir, pid, n_vd)["file"])
         speed, n_train = df["speed"].to_numpy(float), int(len(df) * 0.8)
         rng = np.random.default_rng([seed, pid, 77])
@@ -107,25 +106,15 @@ def _job(a):
 
 
 def main() -> int:
-    from multiprocessing import Pool
-
-    import pandas as pd
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = parser(__doc__)
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--num-vd", type=int, default=32)
-    ap.add_argument("--rounds", type=int, default=5, help="起始全域模型先訓練幾輪（DP σ=1.1）")
-    ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
-    ap.add_argument("--pids", type=int, nargs="+", default=[0, 8, 16, 24])
-    ap.add_argument("--trials", type=int, default=100, help="有事故、沒事故各重訓幾次")
     ap.add_argument("--out", required=True)
+    add_options(ap, {"rounds": "起始全域模型先訓練幾輪（DP σ=1.1）", "trials": "有事故、沒事故各重訓幾次"},
+                num_vd=32, rounds=5, seeds=[1, 2, 3], pids=[0, 8, 16, 24], trials=100)
     a = ap.parse_args()
     with Pool(min(len(a.seeds), 4)) as pool:
         rows = sum(pool.map(_job, [(a.data_dir, a.num_vd, a.rounds, s, a.pids, a.trials) for s in a.seeds]), [])
-    Path(a.out).mkdir(parents=True, exist_ok=True)
-    with open(Path(a.out) / "summary.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, rows[0].keys())
-        w.writeheader()
-        w.writerows(rows)
+    write_rows(Path(a.out) / "summary.csv", rows)
     t = pd.DataFrame(rows).groupby(["mode", "seed"])[["auc_incident", "recon_mae_kmh", "recon_median_kmh",
                                                     "guess_mean_mae_kmh"]].mean()
     print(t.round(3).to_string())

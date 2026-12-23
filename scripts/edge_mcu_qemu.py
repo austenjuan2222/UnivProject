@@ -11,21 +11,21 @@ QEMU 只模擬指令行為，不模擬時脈週期、快取或耗電：指令數
 """
 from __future__ import annotations
 
-import argparse
-import csv
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from evalkit import add_options, load_all, parser, train_global, write_rows  # noqa: E402
 from edge_int8 import OUT_FRAC, _q, predict_int8, quantize  # noqa: E402
 from edge_int8_c import to_c  # noqa: E402
+from edge_numpy import predict  # noqa: E402
 
 CC = "arm-none-eabi-gcc"
 QEMU = "qemu-system-arm"
@@ -153,26 +153,10 @@ def run_board(q: dict, X: np.ndarray, board: str, opt: str = "-O2", repeat: int 
             "instructions": stat["T"] * instr_per_tick / (len(xi) * repeat), "stack_bytes": stat["S"], **model_size(q, board)}
 
 
-def train_global(data_dir: str, n_vd: int, rounds: int, seed: int, sigma: float = 1.1):
-    """numpy 版聯邦訓練（FedAvg、record-level DP），設定和 mec_sim 的單層基準相同。"""
-    from data import load_client_arrays
-    from edge_numpy import dp_train
-    from mec_sim import flat, init_params, unflat
-    data = [load_client_arrays(data_dir, i, n_vd, 12, 0.8, 1, "tod", False) for i in range(n_vd)]
-    g = init_params(data[0]["X_train"].shape[1], 32, np.random.default_rng([seed, 0]))
-    w = np.array([len(d["y_train"]) for d in data], float)
-    for rnd in range(1, rounds + 1):
-        gv = flat(g)
-        U = [flat(dp_train(dict(g), d["X_train"], d["y_train"], 1, 64, 0.2, sigma, 1.0,
-                           np.random.default_rng([seed, pid, rnd]))[0]) - gv for pid, d in enumerate(data)]
-        g = unflat(gv + np.average(U, axis=0, weights=w), g)
-    return g, data
-
-
 def _job(a):
     data_dir, n_vd, rounds, seed, n_mcu = a
-    from edge_numpy import predict
-    g, data = train_global(data_dir, n_vd, rounds, seed)
+    data = load_all(data_dir, n_vd)
+    g = train_global(data, rounds, seed)
     q = quantize(g, np.concatenate([d["X_train"] for d in data[:4]]))
     e = {"f": [], "i": [], "n": []}
     for d in data:
@@ -188,24 +172,16 @@ def _job(a):
 
 
 def main() -> int:
-    from multiprocessing import Pool
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = parser(__doc__)
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--num-vd", type=int, default=32)
-    ap.add_argument("--rounds", type=int, default=20)
-    ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
-    ap.add_argument("--n", type=int, default=320, help="送進模擬器的真實測試視窗數")
     ap.add_argument("--out", required=True)
+    add_options(ap, {"n": "送進模擬器的真實測試視窗數"}, num_vd=32, rounds=20, seeds=[1, 2, 3], n=320)
     a = ap.parse_args()
     if not available():
         raise SystemExit(f"需要 {CC} 和 {QEMU}，見檔頭說明")
     with Pool(min(len(a.seeds), 4)) as pool:
         rows = sum(pool.map(_job, [(a.data_dir, a.num_vd, a.rounds, s, a.n) for s in a.seeds]), [])
-    Path(a.out).mkdir(parents=True, exist_ok=True)
-    with open(Path(a.out) / "summary.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, rows[0].keys())
-        w.writeheader()
-        w.writerows(rows)
+    write_rows(Path(a.out) / "summary.csv", rows)
     print("| seed | 晶片 | 逐位元不同 | 指令數／次 | flash | 堆疊 | MAE float32／int8 | naive |\n|---|---|---|---|---|---|---|---|")
     for r in rows:
         print(f"| {r['seed']} | {r['board']} | {r['mismatch']}／{r['n']} | {r['instructions']:.0f} | {r['flash_bytes']} B "

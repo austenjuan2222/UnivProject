@@ -26,9 +26,6 @@
 """
 from __future__ import annotations
 
-import argparse
-import json
-import sys
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -36,15 +33,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from data import load_manifest, read_vd_csv  # noqa: E402
-from edge_numpy import grad_sum, predict, sampling  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
-from nationwide_eval import (BANDS, JAM_KMH, day_bootstrap, parse_fold, region, split_with_times,  # noqa: E402
-                             time_band, train_fedavg)
+from evalkit import (BANDS, FED, JAM_KMH, add_options, day_ci, make_out, parser, sample_info, save_report, score,
+                     stack_seeds, time_band)
+from data import load_manifest
+from edge_numpy import predict
+from mec import vd_direction, vd_km
+from nationwide_eval import load_fold, local_finetune, parse_fold, split_with_times, train_fedavg
 
 KM_MAX = 373.0
 N_EXTRA = 5
@@ -52,22 +46,9 @@ METHODS = ["base", "base+gate60", "base+sel", "base+ft", "base+ft+sel", "abs", "
 TREND_KMH = 5.0
 
 
-def train_target_times(df: pd.DataFrame, fold: tuple, lookback: int, train_frac: float = 0.8) -> np.ndarray:
-    """訓練視窗的目標時間點（和 data.make_windows 的 NaN 篩選一致）。"""
-    t = pd.to_datetime(df["time"]).reset_index(drop=True)
-    x = df["speed"].to_numpy(dtype=float)
-    _, train_end, test_end = fold
-    if train_end is None:
-        split = int(len(x) * train_frac)
-    else:
-        split = int((t < pd.Timestamp(train_end)).sum())
-    seg = x[:split]
-    n = len(seg) - lookback
-    if n <= 0:
-        return np.array([], dtype="datetime64[ns]")
-    idx = np.arange(lookback)[None, :] + np.arange(n)[:, None]
-    ok = ~np.isnan(seg[idx]).any(axis=1) & ~np.isnan(seg[lookback:])
-    return t[lookback:split].to_numpy()[ok]
+def train_target_times(df: pd.DataFrame, fold: tuple, lookback: int) -> np.ndarray:
+    """訓練視窗的目標時間點。"""
+    return split_with_times(df, fold, lookback, "")["t_train"]
 
 
 def extra_features(X: np.ndarray, mean: float, std: float, lookback: int, vdid: str) -> np.ndarray:
@@ -85,35 +66,6 @@ def augment(d: dict, lookback: int) -> dict:
         X = d[f"X_{s}"]
         out[f"X_{s}"] = np.concatenate([extra_features(X, d["mean"], d["std"], lookback, d["vdid"]), X], 1)
     return out
-
-
-def load_fold(data_dir: Path, fold: tuple, lookback: int, calendar: str) -> list[dict]:
-    clients = []
-    for c in load_manifest(data_dir)["clients"]:
-        df = read_vd_csv(data_dir / c["file"])
-        d = split_with_times(df, fold, lookback, calendar)
-        if len(d["y_train"]) == 0 or len(d["y_test"]) == 0:
-            continue
-        d["t_train"] = train_target_times(df, fold, lookback)
-        assert len(d["t_train"]) == len(d["y_train"])
-        d["vdid"] = c["vdid"]
-        clients.append(d)
-    return clients
-
-
-def local_finetune(p: dict, X: np.ndarray, y: np.ndarray, epochs: int, batch_size: int, lr: float,
-                   rng: np.random.Generator, loss: str = "mse") -> dict:
-    """本地微調（不加雜訊、整批梯度範數裁到 1.0 防發散）；結果只留在這台 VD。"""
-    q, n_steps, expected = sampling(len(y), batch_size)
-    for _ in range(epochs * n_steps):
-        m = rng.random(len(y)) < q
-        if not m.any():
-            continue
-        g = {k: v / expected for k, v in grad_sum(p, X[m], y[m], loss=loss).items()}
-        norm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in g.values())))
-        f = min(1.0, 1.0 / (norm + 1e-6))
-        p = {k: (p[k] - lr * f * g[k]).astype(np.float32) for k in p}
-    return p
 
 
 def cells(times, last_raw: np.ndarray) -> np.ndarray:
@@ -177,11 +129,7 @@ def _job(args):
         y = d["y_test"] * d["std"] + d["mean"]
         raw = d["X_test"][:, -a.lookback:] * d["std"] + d["mean"]
         trend = raw[:, -1] - raw[:, -4]
-        tt = pd.DatetimeIndex(d["t_test"])
-        km = vd_km(d["vdid"])
-        cols = {"vdid": d["vdid"], "dir": "北向" if vd_direction(d["vdid"]) == "N" else "南向", "km": km,
-                "region": region(km), "time": tt, "band": time_band(tt.hour + tt.minute / 60),
-                "date": tt.normalize(), "y": y.astype(np.float32), "last": raw[:, -1].astype(np.float32),
+        cols = {**sample_info(d), "y": y.astype(np.float32), "last": raw[:, -1].astype(np.float32),
                 "trend": np.where(trend <= -TREND_KMH, "下降", np.where(trend >= TREND_KMH, "回升", "平穩"))}
         for m, p in preds.items():
             cols[f"e_{m}"] = (p - y).astype(np.float32)   # 有號誤差
@@ -211,34 +159,20 @@ def summarize(all_df: pd.DataFrame, seeds: list[int]) -> pd.DataFrame:
     rng = np.random.default_rng(0)
     for fold, df in all_df.groupby("fold", sort=False):
         base = df[df["seed"] == seeds[0]].reset_index(drop=True)
-        avg = {}
-        for m in METHODS:
-            stack = np.stack([df[df["seed"] == s][f"e_{m}"].to_numpy() for s in seeds], 1)
-            base[f"ae_{m}"] = np.abs(stack).mean(1)                 # 各 seed 絕對誤差平均（＝seed 平均 MAE 的逐筆版）
-            base[f"se_{m}"] = stack.mean(1)                         # 有號誤差（seed 平均）
-            for i, s in enumerate(seeds):
-                base[f"ae_{m}_s{s}"] = np.abs(stack[:, i])
-            avg[m] = base[f"ae_{m}"]
-        base["ae_naive"] = base["e_naive"].abs()
+        errs = {m: stack_seeds(df, seeds, f"e_{m}") for m in METHODS}      # 有號誤差（樣本, seed）
+        naive = base["e_naive"].abs().to_numpy(float)
         for gname, fn in GROUPS.items():
-            sub = base[np.asarray(fn(base))]
-            if len(sub) == 0:
+            k = np.asarray(fn(base))
+            if not k.any():
                 continue
-            nv = float(sub["ae_naive"].mean())
-            mb = float(sub["ae_base"].mean())
+            date, vds, ref = base["date"][k], base["vdid"][k].nunique(), np.abs(errs["base"][k])
             for m in METHODS:
-                per_seed = [float(sub[f"ae_{m}_s{s}"].mean()) for s in seeds]
-                mae = float(np.mean(per_seed))
-                d1 = sub.assign(d=sub[f"ae_{m}"] - sub["ae_naive"]).groupby("date")["d"].agg(["sum", "count"])
-                lo, hi = day_bootstrap(d1["sum"].to_numpy(), d1["count"].to_numpy(), rng)
-                d2 = sub.assign(d=sub[f"ae_{m}"] - sub["ae_base"]).groupby("date")["d"].agg(["sum", "count"])
-                blo, bhi = day_bootstrap(d2["sum"].to_numpy(), d2["count"].to_numpy(), rng)
-                rows.append({"fold": fold, "group": gname, "method": m, "n": len(sub), "days": len(d1),
-                             "vds": sub["vdid"].nunique(), "mae": mae,
-                             "mae_seeds": " / ".join(f"{v:.3f}" for v in per_seed), "naive": nv,
-                             "improve_pct": 100 * (1 - mae / nv), "seeds_beat_naive": sum(v < nv for v in per_seed),
-                             "vs_naive_lo": lo, "vs_naive_hi": hi, "vs_base": mae - mb, "vs_base_lo": blo,
-                             "vs_base_hi": bhi, "bias": float(sub[f"se_{m}"].mean())})
+                e = np.abs(errs[m][k])
+                s = score(e, naive[k])
+                (lo, hi), (blo, bhi) = (day_ci(e.mean(1) - r, date, rng) for r in (naive[k], ref.mean(1)))
+                rows.append({"fold": fold, "group": gname, "method": m, "n": int(k.sum()), "days": date.nunique(),
+                             "vds": vds, **s, "vs_naive_lo": lo, "vs_naive_hi": hi, "vs_base": s["mae"] - ref.mean(),
+                             "vs_base_lo": blo, "vs_base_hi": bhi, "bias": errs[m][k].mean()})
     return pd.DataFrame(rows)
 
 
@@ -247,18 +181,16 @@ def error_sources(all_df: pd.DataFrame, seeds: list[int]) -> pd.DataFrame:
     rows = []
     for fold, df in all_df.groupby("fold", sort=False):
         b = df[df["seed"] == seeds[0]].reset_index(drop=True)
-        se = np.stack([df[df["seed"] == s]["e_base"].to_numpy() for s in seeds], 1)
+        se = stack_seeds(df, seeds, "e_base")
         b["ae"], b["se"] = np.abs(se).mean(1), se.mean(1)
         for gname, fn in GROUPS.items():
             sub = b[np.asarray(fn(b))]
             for tr in ["下降", "平穩", "回升"]:
                 s2 = sub[sub["trend"] == tr]
-                if len(s2) == 0:
-                    continue
-                rows.append({"fold": fold, "group": gname, "trend": tr, "share": len(s2) / len(sub),
-                             "mae": float(s2["ae"].mean()), "naive": float(s2["e_naive"].abs().mean()),
-                             "bias": float(s2["se"].mean()),
-                             "err_share": float(s2["ae"].sum() / sub["ae"].sum())})
+                if len(s2):
+                    rows.append({"fold": fold, "group": gname, "trend": tr, "share": len(s2) / len(sub),
+                                 "mae": s2["ae"].mean(), "naive": s2["e_naive"].abs().mean(), "bias": s2["se"].mean(),
+                                 "err_share": s2["ae"].sum() / sub["ae"].sum()})
     return pd.DataFrame(rows)
 
 
@@ -285,44 +217,22 @@ def markdown(summary: pd.DataFrame, src: pd.DataFrame, a) -> str:
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("--data-dir", required=True)
-    p.add_argument("--out", default="results/weak_spot")
-    p.add_argument("--folds", nargs="+", default=["main", "w3", "w4"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--local-epochs", type=int, default=1)
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--lr", type=float, default=0.2)
-    p.add_argument("--sigma", type=float, default=1.1)
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--nodp-grad-clip", type=float, default=1.0)
-    p.add_argument("--ft-epochs", type=int, default=2)
-    p.add_argument("--ft-lr", type=float, default=0.05)
-    p.add_argument("--hidden", type=int, default=32)
-    p.add_argument("--lookback", type=int, default=12)
-    p.add_argument("--calendar", default="tod")
-    p.add_argument("--workers", type=int, default=4)
+    add_options(p, out="results/weak_spot", folds=["main", "w3", "w4"], seeds=[1, 2, 3], nodp_grad_clip=1.0,
+                ft_epochs=2, ft_lr=0.05, workers=4, **FED)
     a = p.parse_args(argv)
     data_dir = Path(a.data_dir).resolve()
     a.n_vd = len(load_manifest(data_dir)["clients"])
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = make_out(a.out)
     folds = [parse_fold(f) for f in a.folds]
     jobs = [(str(data_dir), f, s, a) for f in folds for s in a.seeds]
     with Pool(min(a.workers, len(jobs))) as pool:
         frames = pool.map(_job, jobs, chunksize=1)
     all_df = pd.concat(frames, ignore_index=True)
-    summary = summarize(all_df, a.seeds)
-    src = error_sources(all_df, a.seeds)
-    summary.to_csv(out / "groups.csv", index=False, encoding="utf-8")
-    src.to_csv(out / "error_sources.csv", index=False, encoding="utf-8")
+    summary, src = summarize(all_df, a.seeds), error_sources(all_df, a.seeds)
     md = markdown(summary, src, a)
-    (out / "summary.md").write_text(md, encoding="utf-8")
-    cfg = dict(vars(a))
-    cfg["folds_resolved"] = [list(f) for f in folds]
-    cfg["data_dir"] = str(data_dir)
-    (out / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    save_report(out, md, vars(a) | {"folds_resolved": folds, "data_dir": str(data_dir)}, groups=summary, error_sources=src)
     print(md)
 
 

@@ -12,36 +12,25 @@ VD 端訓練用 edge_numpy（record-level DP-SGD，和 mec_sim.py 相同），�
 """
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from data import load_client_arrays, load_manifest  # noqa: E402
+from evalkit import JAM_KMH, add_options, flat, init_params, load_all, make_out, parser, unflat  # noqa: E402
 from edge_numpy import dp_train  # noqa: E402
 from mec import fedavg  # noqa: E402
-from mec_sim import evaluate, flat, init_params, unflat  # noqa: E402
-
-JAM_KMH = 60.0
+from mec_sim import evaluate  # noqa: E402
 
 
 def iid_partition(clients: list[dict], rng: np.random.Generator) -> list[dict]:
     """IID 對照：把所有 VD 的訓練視窗（已各自標準化）混在一起打散，照原本每台的筆數重新分配。測試集不動。"""
-    X = np.concatenate([d["X_train"] for d in clients])
-    y = np.concatenate([d["y_train"] for d in clients])
-    idx = rng.permutation(len(y))
-    out, s = [], 0
-    for d in clients:
-        n = len(d["y_train"])
-        take = idx[s:s + n]
-        s += n
-        out.append(dict(d, X_train=X[take], y_train=y[take]))
-    return out
+    X, y = (np.concatenate([d[k] for d in clients]) for k in ("X_train", "y_train"))
+    ends = np.cumsum([len(d["y_train"]) for d in clients])
+    return [dict(d, X_train=X[i], y_train=y[i]) for d, i in zip(clients, np.split(rng.permutation(len(y)), ends[:-1]))]
 
 
 def jam_fraction(d: dict) -> float:
@@ -69,25 +58,16 @@ def run(clients: list[dict], eval_clients: list[dict], a, seed: int) -> dict:
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("--data-dir", required=True)
-    p.add_argument("--out", default="results/noniid")
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--snapshots", nargs="+", type=int, default=[1, 2, 5, 10, 15])
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--lr", type=float, default=0.2)
-    p.add_argument("--sigma", type=float, default=1.1)
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--hidden", type=int, default=32)
+    add_options(p, out="results/noniid", seeds=[1, 2, 3], rounds=20, snapshots=[1, 2, 5, 10, 15], batch_size=64, lr=0.2,
+                sigma=1.1, clip=1.0, hidden=32)
     a = p.parse_args(argv)
 
-    n = len(load_manifest(a.data_dir)["clients"])
-    data_dir = str(Path(a.data_dir).resolve())
-    real = [load_client_arrays(data_dir, i, n, 12, 0.8, 1, "tod") for i in range(n)]
+    real = load_all(a.data_dir)
+    n = len(real)
     jam = np.array([jam_fraction(d) for d in real])
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = make_out(a.out)
 
     res = {"real": [], "iid": []}
     for seed in a.seeds:

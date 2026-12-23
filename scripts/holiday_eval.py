@@ -11,9 +11,7 @@
 """
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -21,16 +19,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from data import load_manifest, read_vd_csv  # noqa: E402
-from edge_numpy import predict  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
-from nationwide_eval import BANDS, JAM_KMH, REGIONS, region, time_band, train_fedavg  # noqa: E402
-from vd_preprocess import FREQ, _finalize, _partials, fill_short_gaps, safe_name  # noqa: E402
-from weak_spot_fix import cells, load_fold, local_finetune, select_mask  # noqa: E402
+from evalkit import (BANDS, FED, JAM_KMH, REGIONS, add_options, direction, make_out, parser, region, save_report, score,
+                     time_band, write_json)
+from data import load_manifest, read_vd_csv
+from edge_numpy import predict
+from mec import vd_km
+from nationwide_eval import load_fold, local_finetune, train_fedavg
+from vd_preprocess import FREQ, _finalize, _partials, fill_short_gaps, safe_name
+from weak_spot_fix import cells, select_mask
 
 
 def days(start: str, end: str) -> list[str]:
@@ -81,7 +77,7 @@ def prep(fold: dict, raw_dirs: list[Path], vdids: list[str], out: Path, workers:
     with Pool(workers) as pool:
         allp = pd.concat(pool.map(_day_partials, [(f, vdids) for f in files], chunksize=1), ignore_index=True)
     index = pd.date_range(fold["train_start"], pd.Timestamp(fold["test_end"]) - pd.Timedelta(FREQ), freq=FREQ)
-    out.mkdir(parents=True, exist_ok=True)
+    make_out(out)
     for old in out.glob("VD-*.csv"):
         old.unlink()
     groups = {k: g.drop(columns="vdid") for k, g in allp.groupby("vdid", observed=True)}
@@ -100,7 +96,7 @@ def prep(fold: dict, raw_dirs: list[Path], vdids: list[str], out: Path, workers:
         clients.append({"partition": len(clients), "vdid": v, "file": f"{safe_name(v)}.csv", "valid_ratio": round(ratio, 4)})
     m = {"freq_minutes": 5, "start": str(index[0]), "end": str(index[-1]), "num_steps": len(index),
          "fold": fold, "requested": len(vdids), "dropped": dropped, "clients": clients}
-    (out / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(out / "manifest.json", m)
     return m
 
 
@@ -157,7 +153,7 @@ def load_preds(out: Path, seeds: list[int], fold: dict) -> pd.DataFrame:
     df["band"] = pd.Categorical(time_band(t.hour + t.minute / 60), categories=BANDS)
     vds = pd.Series(df["vdid"].cat.categories)
     codes = df["vdid"].cat.codes.to_numpy()
-    df["dir"] = pd.Categorical(np.array(["北向" if vd_direction(v) == "N" else "南向" for v in vds])[codes])
+    df["dir"] = pd.Categorical(np.array([direction(v) for v in vds])[codes])
     df["region"] = pd.Categorical(np.array([region(vd_km(v)) for v in vds])[codes], categories=REGIONS)
     return df
 
@@ -197,7 +193,7 @@ def summarize(df: pd.DataFrame, fold: dict, seeds: list[int]) -> pd.DataFrame:
     rng = np.random.default_rng(0)
     rows, masks = [], group_masks(df)
     in_period = {p: df["date"].isin(ds).to_numpy() for p, ds in fold["periods"].items()}
-    ae = {m: df[[f"ae_{m}_s{s}" for s in seeds]].to_numpy() for m in METHODS}
+    ae = {m: df[[f"ae_{m}_s{s}" for s in seeds]].to_numpy(float) for m in METHODS}
     for (gtype, gname), gm in masks.items():
         gap_boot = {}
         for hol, ctl in PAIRS:
@@ -207,22 +203,18 @@ def summarize(df: pd.DataFrame, fold: dict, seeds: list[int]) -> pd.DataFrame:
                     continue
                 sub = df.iloc[idx]
                 n_vd = sub["vdid"].nunique()
-                nv = sub["ae_naive"].to_numpy()
-                date = sub["date"].to_numpy()
+                nv, date = sub["ae_naive"].to_numpy(float), sub["date"].to_numpy()
                 n_day = pd.Series(date).value_counts().sort_index()
                 enough = len(n_day) >= MIN_DAYS and n_vd >= MIN_VDS and len(sub) >= MIN_N
                 for m in METHODS:
-                    per_seed = ae[m][idx].mean(0, dtype=float)
-                    d = pd.Series(ae[m][idx].mean(1) - nv).groupby(date).sum().sort_index()
-                    bs = boot(d.to_numpy(), n_day.to_numpy(), rng)
-                    gap = float(per_seed.mean() - nv.mean(dtype=float))
+                    err = ae[m][idx]
+                    d = pd.Series(err.mean(1) - nv).groupby(date).sum().sort_index()
+                    bs, s = boot(d.to_numpy(), n_day.to_numpy(), rng), score(err, nv)
+                    gap = s["mae"] - s["naive"]
                     gap_boot[(period, m)] = (gap, bs)
                     row = {"period": period, "grouping": gtype, "group": gname, "method": m, "vds": n_vd,
-                           "days": len(n_day), "n": len(sub), "enough": enough, "mae": per_seed.mean(),
-                           "mae_seeds": " / ".join(f"{v:.3f}" for v in per_seed), "naive": nv.mean(dtype=float),
-                           "improve_pct": 100 * (1 - per_seed.mean() / nv.mean(dtype=float)),
-                           "seeds_beat_naive": int((per_seed < nv.mean(dtype=float)).sum()),
-                           "diff": gap, "diff_lo": np.percentile(bs, 2.5), "diff_hi": np.percentile(bs, 97.5),
+                           "days": len(n_day), "n": len(sub), "enough": enough, **s, "diff": gap,
+                           "diff_lo": np.percentile(bs, 2.5), "diff_hi": np.percentile(bs, 97.5),
                            "bias": float(sub[f"se_{m}"].mean())}
                     if period == hol and (ctl, m) in gap_boot:
                         c_gap, c_bs = gap_boot[(ctl, m)]
@@ -259,7 +251,7 @@ def volume_table(data_dir: Path, fold: dict) -> pd.DataFrame:
             h = d[d["date"].isin(fold["periods"][hol])].join(ref, on=["dow", "slot"]).dropna()
             h["band"] = time_band(h["slot"].to_numpy() / 12)
             g = h.assign(n=1).groupby(["date", "band"])[["volume", "ref_volume", "speed", "ref_speed", "n"]].sum().reset_index()
-            parts.append(g.assign(period=hol, vdid=c["vdid"], dir="北向" if vd_direction(c["vdid"]) == "N" else "南向"))
+            parts.append(g.assign(period=hol, vdid=c["vdid"], dir=direction(c["vdid"])))
     x = pd.concat(parts, ignore_index=True)
     out = []
     for label, cols in {"整段": ["period"], "方向": ["period", "dir"], "每天×方向": ["period", "date", "dir"],
@@ -301,26 +293,18 @@ def markdown(s: pd.DataFrame, day: pd.DataFrame, vol: pd.DataFrame, m: dict, fol
 def report(data_dir: Path, out: Path, fold: dict, seeds: list[int]) -> pd.DataFrame:
     df = load_preds(out, seeds, fold)
     s, d, v = summarize(df, fold, seeds), daily(df, fold, seeds), volume_table(data_dir, fold)
-    for name, t in (("groups", s), ("daily", d), ("volume", v)):
-        t.to_csv(out / f"{name}.csv", index=False, encoding="utf-8")
-    (out / "summary.md").write_text(markdown(s, d, v, load_manifest(data_dir), fold, seeds), encoding="utf-8")
+    save_report(out, markdown(s, d, v, load_manifest(data_dir), fold, seeds), groups=s, daily=d, volume=v)
     return s
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("stage", choices=["prep", "run", "report"])
     p.add_argument("--fold", required=True, choices=list(FOLDS))
     p.add_argument("--data", required=True)
     p.add_argument("--out")
-    p.add_argument("--raw", nargs="+", default=["data/raw", "data/raw_holiday"])
     p.add_argument("--vd-manifest", help="VD 名單取自這份 manifest（只在 prep 用）")
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--workers", type=int, default=3)
-    for name, v in dict(rounds=20, local_epochs=1, batch_size=64, lr=0.2, sigma=1.1, clip=1.0, ft_epochs=2, ft_lr=0.05,
-                        hidden=32, lookback=12).items():
-        p.add_argument("--" + name.replace("_", "-"), type=type(v), default=v)
-    p.add_argument("--calendar", default="tod")
+    add_options(p, raw=["data/raw", "data/raw_holiday"], seeds=[1, 2, 3], workers=3, ft_epochs=2, ft_lr=0.05, **FED)
     a = p.parse_args(argv)
     fold, data_dir = FOLDS[a.fold], Path(a.data)
     if a.stage == "prep":
@@ -328,10 +312,9 @@ def main(argv=None):
         m = prep(fold, [Path(r) for r in a.raw], vdids, data_dir, a.workers)
         print(f"{len(m['clients'])}／{m['requested']} 台；剔除 {m['dropped']}")
         return
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = make_out(a.out)
     if a.stage == "run":
-        (out / "config.json").write_text(json.dumps(vars(a) | {"fold_def": fold}, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(out / "config.json", vars(a) | {"fold_def": fold})
         with Pool(min(a.workers, len(a.seeds))) as pool:
             pool.map(_train, [(str(data_dir), fold, s, a) for s in a.seeds], chunksize=1)
     report(data_dir, out, fold, a.seeds)

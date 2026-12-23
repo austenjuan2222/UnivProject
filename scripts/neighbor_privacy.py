@@ -14,28 +14,20 @@
 """
 from __future__ import annotations
 
-import argparse
-import json
-import sys
+from functools import lru_cache
 from multiprocessing import Pool
 from pathlib import Path
 from statistics import NormalDist
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from weak_spot_v2 import (GROUPS, STEP, _clients, _train_job, markdown, neighbor_features, neighbors,  # noqa: E402
-                          summarize, widen)  # 先載入：它會把 BLAS 設成單緒
+from weak_spot_v2 import (GROUPS, STEP, _clients, _train_job, markdown, neighbor_features, neighbors, plan_runs,
+                          sample_cols, summarize, vd_series, widen)  # 先載入：它會把 BLAS 設成單緒
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from data import load_manifest, read_vd_csv  # noqa: E402
 from edge_numpy import predict  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
-from nationwide_eval import JAM_KMH, parse_fold, region, time_band  # noqa: E402
-from weak_spot_fix import local_finetune  # noqa: E402
+from evalkit import FED, JAM_KMH, add_options, load_params, make_out, parser, save_report  # noqa: E402
+from nationwide_eval import local_finetune  # noqa: E402
 
 VMAX = 120.0
 LAGS = 4
@@ -94,47 +86,39 @@ def attack_success(z: float, stations: int) -> float:
 def _eval_job(args):
     data_dir, fold, seed, part, a = args
     clients = _clients(data_dir, fold, a)
-    g = dict(np.load(Path(a.globals) / f"{fold[0]}_s{seed}.npz"))
+    g = load_params(Path(a.globals) / f"{fold[0]}_s{seed}.npz")
     ids = [d["vdid"] for d in clients]
     nbs = neighbors(ids)
-    files = {c["vdid"]: c["file"] for c in load_manifest(Path(data_dir))["clients"]}
-    cache: dict = {}
 
+    @lru_cache(None)
     def shared(j):
         """VD j 放出的全部版本；亂數種子只跟 VD 有關，所以上下游收到的是同一份。"""
         if j is None:
             return dict.fromkeys(SHARED)
-        if j not in cache:
-            df = read_vd_csv(Path(data_dir) / files[ids[j]])
-            t = pd.DatetimeIndex(df["time"])
-            v, n = df["speed"].to_numpy(float), df["volume"].to_numpy(float)
-            train = np.asarray(t <= clients[j]["t_train"].max())
-            out = {}
-            for z in Z:
-                x = release_speed(v, n, z, np.random.default_rng([seed, j, 76]))
-                out[f"z{z}" if z else "nb"] = shrink(x, z * VMAX / np.where(n > 0, n, np.nan), train)
-            for e in JAM_EPS:
-                out[f"jam{e}"] = release_jam(v, n, e, np.random.default_rng([seed, j, 77]))
-            out["nb2c"] = np.where(np.isnan(n), np.nan, (v - clients[j]["mean"]) / clients[j]["std"])
-            cache[j] = {k: pd.Series(x, t) for k, x in out.items()} | {"real": pd.Series(~np.isnan(n), t)}
-        return cache[j]
+        df = vd_series(data_dir, ids[j])
+        t, v, n = df.index, df["speed"].to_numpy(float), df["volume"].to_numpy(float)
+        train = np.asarray(t <= clients[j]["t_train"].max())
+        out = {}
+        for z in Z:
+            x = release_speed(v, n, z, np.random.default_rng([seed, j, 76]))
+            out[f"z{z}" if z else "nb"] = shrink(x, z * VMAX / np.where(n > 0, n, np.nan), train)
+        for e in JAM_EPS:
+            out[f"jam{e}"] = release_jam(v, n, e, np.random.default_rng([seed, j, 77]))
+        out["nb2c"] = np.where(np.isnan(n), np.nan, (v - clients[j]["mean"]) / clients[j]["std"])
+        return {k: pd.Series(x, t) for k, x in out.items()} | {"real": pd.Series(~np.isnan(n), t)}
 
     parts = []
     for pid in range(part, len(clients), a.parts):
         d = clients[pid]
-        kmh = lambda x: x * d["std"] + d["mean"]  # noqa: E731
-        X, Xte, y = d["X_train"], d["X_test"], kmh(d["y_test"])
-        tt = pd.DatetimeIndex(d["t_test"])
+        X, Xte, cols = d["X_train"], d["X_test"], sample_cols(d)
+        y, tt = cols["y"], cols["time"]
 
         def tune(p, Xt, epochs):
             return local_finetune(p, Xt, d["y_train"], epochs, a.batch_size, a.ft_lr, np.random.default_rng([seed, pid, 999]))
 
         real = shared(pid)["real"]
         clean = np.logical_and.reduce([real.reindex(tt - k * STEP, fill_value=False).to_numpy(bool) for k in range(a.lookback + 1)])
-        km = vd_km(d["vdid"])
-        cols = {"vdid": d["vdid"], "north": region(km) == "北段" and vd_direction(d["vdid"]) == "N",
-                "band": time_band(tt.hour + tt.minute / 60), "time": tt, "date": tt.normalize(), "y": y, "clean": clean,
-                "last": kmh(Xte[:, -1]), "trend": (Xte[:, -1] - Xte[:, -4]) * d["std"], "e_naive": kmh(Xte[:, -1]) - y}
+        cols |= {"clean": clean, "e_naive": cols["last"] - y}
         preds = {"ft": predict(tune(dict(g), X, a.ft_epochs), Xte), "ftx5": predict(tune(dict(g), X, 5 * a.ft_epochs), Xte)}
         near = [shared(j) for j in nbs[pid]]
         for m in SHARED:
@@ -142,45 +126,32 @@ def _eval_job(args):
             f_tr, f_te = (make(d[t], [s[m] for s in near]) for t in ("t_train", "t_test"))
             q = tune(widen(g, f_tr.shape[1]), np.concatenate([f_tr, X], 1), 5 * a.ft_epochs)
             preds[m] = predict(q, np.concatenate([f_te, Xte], 1))
-        parts.append(pd.DataFrame(cols | {f"e_{m}": (kmh(p) - y).astype(np.float32) for m, p in preds.items()}))
-    df = pd.concat(parts, ignore_index=True)
-    df["fold"], df["seed"] = fold[0], seed
-    return df
+        parts.append(pd.DataFrame(cols | {f"e_{m}": (p * d["std"] + d["mean"] - y).astype(np.float32) for m, p in preds.items()}))
+    return pd.concat(parts, ignore_index=True).assign(fold=fold[0], seed=seed)
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("--data-dir", required=True)
     p.add_argument("--globals", help="第 75 項訓練好的全域模型；不給就訓練到 <out>/globals")
     p.add_argument("--out", required=True)
-    p.add_argument("--folds", nargs="+", default=["main", "w3", "w4"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--workers", type=int, default=8)
-    p.set_defaults(rounds=20, ft_epochs=2, ft_lr=0.05, local_epochs=1, batch_size=64, lr=0.2, sigma=1.1, clip=1.0,
-                   hidden=32, lookback=12, calendar="tod")
+    add_options(p, folds=["main", "w3", "w4"], seeds=[1, 2, 3], workers=8)
+    p.set_defaults(ft_epochs=2, ft_lr=0.05, **FED)
     a = p.parse_args(argv)
-    data_dir, out = str(Path(a.data_dir).resolve()), Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    folds = [parse_fold(f) for f in a.folds]
-    runs = [(data_dir, f, s) for f in folds for s in a.seeds]
-    a.parts = max(1, -(-a.workers // len(runs)))
+    out, runs = plan_runs(a)
     with Pool(a.workers) as pool:
         if a.globals is None:
-            a.globals = str(out / "globals")
-            Path(a.globals).mkdir(exist_ok=True)
+            a.globals = str(make_out(out / "globals"))
             pool.map(_train_job, [(*r, a) for r in runs], chunksize=1)
         df = pd.concat(pool.map(_eval_job, [(*r, i, a) for r in runs for i in range(a.parts)], chunksize=1), ignore_index=True)
     for m in RAW:
         df[f"e_{m}+gate60"] = df[f"e_{m}"].where(df["last"] >= JAM_KMH, df["e_naive"])
     df.to_pickle(out / "errors.pkl")
     summary, pairs = summarize(df, a.seeds, METHODS, PAIRS, EVAL_GROUPS)
-    summary.to_csv(out / "groups.csv", index=False, encoding="utf-8")
-    pairs.to_csv(out / "pairs.csv", index=False, encoding="utf-8")
     cost = pd.DataFrame([{"z": z, "stations": k, "epsilon": vehicle_epsilon(z, k), "attack_success": attack_success(z, k)}
                          for z in Z[1:] for k in (1, 20, 240, 800)])
     cost.to_csv(out / "vehicle_cost.csv", index=False)
-    (out / "summary.md").write_text(markdown(summary, pairs, METHODS, "有保護的相鄰測站分享"), encoding="utf-8")
-    (out / "config.json").write_text(json.dumps(vars(a), ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    save_report(out, markdown(summary, pairs, METHODS, "有保護的相鄰測站分享"), vars(a), groups=summary, pairs=pairs)
     print(cost.to_string(), "完成", sep="\n")
 
 

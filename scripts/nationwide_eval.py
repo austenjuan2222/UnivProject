@@ -25,10 +25,7 @@ VD 端訓練用 edge_numpy（和 Opacus 同一個 DP-SGD 演算法，只靠 nump
 """
 from __future__ import annotations
 
-import argparse
-import json
 import re
-import sys
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -36,41 +33,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from evalkit import (BANDS, FED, JAM_KMH, REGIONS, add_options, day_ci, init_params, load_params, make_out,  # noqa: F401
+                     parser, region, sample_info, save_report, score, stack_seeds, time_band)
+from data import calendar_features, load_manifest, read_vd_csv, split_series
+from edge_numpy import dp_train, grad_sum, per_sample_grads, predict, sampling
 
-from data import calendar_features, load_manifest, read_vd_csv, split_series  # noqa: E402
-from edge_numpy import dp_train, per_sample_grads, predict, sampling  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
-
-KEYS = ["net.0.weight", "net.0.bias", "net.2.weight", "net.2.bias", "net.4.weight", "net.4.bias"]
 FOLDS = {"w3": ("2024-03-18", "2024-03-25"), "w4": ("2024-03-25", "2024-04-01")}
-BANDS = ["晨峰", "昏峰", "離峰", "夜間"]
-REGIONS = ["北段", "中段", "南段"]
-JAM_KMH = 60.0
 ORDER = {"region": REGIONS, "dir": ["北向", "南向"], "band": BANDS, "daytype": ["平日", "假日"]}
-
-
-def time_band(hours: np.ndarray) -> np.ndarray:
-    """目標時間點的小時（可帶小數）→ 晨峰／昏峰／夜間／離峰。"""
-    h = np.asarray(hours, dtype=float)
-    out = np.full(h.shape, "離峰", dtype=object)
-    out[(h >= 7) & (h < 9)] = "晨峰"
-    out[(h >= 17) & (h < 19)] = "昏峰"
-    out[(h >= 22) | (h < 6)] = "夜間"
-    return out
-
-
-def region(km: float) -> str:
-    return "北段" if km < 100 else ("中段" if km < 250 else "南段")
-
-
-def init_params(n_in: int, hidden: int, rng: np.random.Generator) -> dict:
-    """和 torch.nn.Linear 預設初始化同分佈（同 scripts/mec_sim.py）。"""
-    shapes = [(hidden, n_in), (hidden,), (hidden, hidden), (hidden,), (1, hidden), (1,)]
-    fans = [n_in, n_in, hidden, hidden, hidden, hidden]
-    return {k: rng.uniform(-1 / np.sqrt(f), 1 / np.sqrt(f), s).astype(np.float32)
-            for k, s, f in zip(KEYS, shapes, fans)}
 
 
 def parse_fold(spec: str) -> tuple[str, str | None, str | None]:
@@ -82,8 +51,16 @@ def parse_fold(spec: str) -> tuple[str, str | None, str | None]:
     return name, train_end, test_end
 
 
+def window_times(t: pd.Series, x: np.ndarray, lookback: int) -> np.ndarray:
+    """每個有效視窗的目標時間點（輸入和目標都沒有缺值，和 data.make_windows 的篩選一致）。"""
+    if len(x) <= lookback:
+        return np.array([], dtype="datetime64[ns]")
+    ok = ~np.isnan(np.lib.stride_tricks.sliding_window_view(x, lookback + 1)).any(axis=1)
+    return t[lookback:].to_numpy()[ok]
+
+
 def split_with_times(df: pd.DataFrame, fold: tuple, lookback: int, calendar: str, train_frac: float = 0.8) -> dict:
-    """和 data.split_series 完全相同的切法與視窗，另外回傳每個測試樣本的目標時間點。
+    """和 data.split_series 完全相同的切法與視窗，另外回傳每個訓練／測試樣本的目標時間點。
 
     fold 是 main 時用 train_frac；否則訓練段到 train_end（不含）、測試段到 test_end（不含）。
     """
@@ -93,23 +70,16 @@ def split_with_times(df: pd.DataFrame, fold: tuple, lookback: int, calendar: str
     if train_end is None:
         end, split = len(x), int(len(x) * train_frac)
     else:
-        end = int((t < pd.Timestamp(test_end)).sum())
-        split = int((t < pd.Timestamp(train_end)).sum())
+        split, end = (int((t < pd.Timestamp(e)).sum()) for e in (train_end, test_end))
         if not 0 < split < end:
             raise ValueError(f"切點不在資料範圍內：{fold}")
     x, t = x[:end], t[:end]
     cal = calendar_features(t, calendar) if calendar else None
     d = split_series(x, lookback, (split + 0.5) / end, 1, cal)   # +0.5：讓 int(len×frac) 剛好等於 split
     assert d["split_index"] == split
-    seg = x[split:]
-    n = len(seg) - lookback
-    if n > 0 and np.isfinite(d["mean"]):   # 訓練段全缺時 split_series 不產生測試視窗，呼叫端會略過這台
-        idx = np.arange(lookback)[None, :] + np.arange(n)[:, None]
-        ok = ~np.isnan(seg[idx]).any(axis=1) & ~np.isnan(seg[lookback:])
-        d["t_test"] = t[split + lookback:].to_numpy()[ok]
-    else:
-        d["t_test"] = np.array([], dtype="datetime64[ns]")
-    assert len(d["t_test"]) == len(d["y_test"])
+    z = x - d["mean"]   # 訓練段全缺時平均是 NaN，兩段都不會有視窗
+    d["t_train"], d["t_test"] = window_times(t[:split], z[:split], lookback), window_times(t[split:], z[split:], lookback)
+    assert len(d["t_test"]) == len(d["y_test"]) and len(d["t_train"]) == len(d["y_train"])
     return d
 
 
@@ -120,32 +90,34 @@ def load_fold(data_dir: Path, fold: tuple, lookback: int, calendar: str) -> list
         if len(d["y_train"]) == 0 or len(d["y_test"]) == 0:
             print(f"略過 {c['vdid']}（{fold[0]} 有效視窗不足）", flush=True)
             continue
-        d["vdid"] = c["vdid"]
-        clients.append(d)
+        clients.append(d | {"vdid": c["vdid"]})
     return clients
 
 
-def sgd_train(p: dict, X: np.ndarray, y: np.ndarray, epochs: int, batch_size: int, lr: float,
-              grad_clip: float, rng: np.random.Generator) -> dict:
-    """無 DP 對照：同樣 Poisson 取樣的小批次 SGD（MSE），grad_clip > 0 時把整批梯度的範數裁到 grad_clip
-    （同 Flower 主實驗的 nodp-grad-clip：只穩定訓練，沒有隱私保證）。"""
+def local_finetune(p: dict, X: np.ndarray, y: np.ndarray, epochs: int, batch_size: int, lr: float,
+                   rng: np.random.Generator, loss: str = "mse", grad_clip: float = 1.0,
+                   grads=grad_sum) -> dict:
+    """不加雜訊的小批次 SGD（Poisson 取樣）：整批梯度的範數裁到 grad_clip 防發散（0 = 不裁），沒有隱私保證。
+    用在本機微調（結果只留在這台 VD）和無 DP 對照組（同 Flower 主實驗的 nodp-grad-clip）。"""
     q, n_steps, expected = sampling(len(y), batch_size)
-    for _ in range(epochs):
-        for _ in range(n_steps):
-            m = rng.random(len(y)) < q
-            if not m.any():
-                continue
-            gs = per_sample_grads(p, X[m], y[m])
-            g = {k: v.sum(0) / expected for k, v in gs.items()}
-            norm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in g.values())))
-            f = min(1.0, grad_clip / (norm + 1e-6)) if grad_clip > 0 else 1.0
-            p = {k: (p[k] - lr * f * g[k]).astype(np.float32) for k in p}
+    for _ in range(epochs * n_steps):
+        m = rng.random(len(y)) < q
+        if not m.any():
+            continue
+        g = {k: v / expected for k, v in grads(p, X[m], y[m], loss=loss).items()}
+        norm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in g.values())))
+        f = min(1.0, grad_clip / (norm + 1e-6)) if grad_clip > 0 else 1.0
+        p = {k: (p[k] - lr * f * g[k]).astype(np.float32) for k in p}
     return p
 
 
+def _expanded_grads(p: dict, X: np.ndarray, y: np.ndarray, loss: str) -> dict:
+    """同 grad_sum，但逐筆展開再相加：捨入順序不同，無 DP 對照組沿用這個才能重現先前紀錄的數字。"""
+    return {k: v.sum(0) for k, v in per_sample_grads(p, X, y).items()}
+
+
 def train_fedavg(clients: list[dict], a, use_dp: bool, seed: int) -> dict:
-    n_in = clients[0]["X_train"].shape[1]
-    g = init_params(n_in, a.hidden, np.random.default_rng([seed, 0]))
+    g = init_params(clients[0]["X_train"].shape[1], a.hidden, np.random.default_rng([seed, 0]))
     w = np.array([len(d["y_train"]) for d in clients], dtype=np.float64)
     w /= w.sum()
     for rnd in range(1, a.rounds + 1):
@@ -156,8 +128,8 @@ def train_fedavg(clients: list[dict], a, use_dp: bool, seed: int) -> dict:
                 local, _, _ = dp_train(dict(g), d["X_train"], d["y_train"], a.local_epochs, a.batch_size, a.lr,
                                        a.sigma, a.clip, rng)
             else:
-                local = sgd_train(dict(g), d["X_train"], d["y_train"], a.local_epochs, a.batch_size, a.lr,
-                                  a.nodp_grad_clip, rng)
+                local = local_finetune(g, d["X_train"], d["y_train"], a.local_epochs, a.batch_size, a.lr, rng,
+                                       grad_clip=a.nodp_grad_clip, grads=_expanded_grads)
             for k in acc:
                 acc[k] += w[pid] * local[k]
         g = {k: v.astype(np.float32) for k, v in acc.items()}
@@ -167,18 +139,11 @@ def train_fedavg(clients: list[dict], a, use_dp: bool, seed: int) -> dict:
 def errors_frame(g: dict, clients: list[dict]) -> pd.DataFrame:
     parts = []
     for d in clients:
-        X, y = d["X_test"], d["y_test"]
-        pred = predict(g, X) * d["std"] + d["mean"]
-        yk = y * d["std"] + d["mean"]
-        naive = X[:, -1] * d["std"] + d["mean"]
-        tt = pd.DatetimeIndex(d["t_test"])
-        km = vd_km(d["vdid"])
+        X, info = d["X_test"], sample_info(d)
+        pred, y, naive = (z * d["std"] + d["mean"] for z in (predict(g, X), d["y_test"], X[:, -1]))
         parts.append(pd.DataFrame({
-            "vdid": d["vdid"], "dir": "北向" if vd_direction(d["vdid"]) == "N" else "南向", "km": km,
-            "region": region(km), "time": tt,
-            "band": time_band(tt.hour + tt.minute / 60), "daytype": np.where(tt.dayofweek >= 5, "假日", "平日"),
-            "date": tt.normalize(), "y": yk.astype(np.float32),
-            "err": np.abs(pred - yk).astype(np.float32), "err_naive": np.abs(naive - yk).astype(np.float32)}))
+            **info, "daytype": np.where(info["time"].dayofweek >= 5, "假日", "平日"), "y": y.astype(np.float32),
+            "err": np.abs(pred - y).astype(np.float32), "err_naive": np.abs(naive - y).astype(np.float32)}))
     df = pd.concat(parts, ignore_index=True)
     for col, cats in ORDER.items():   # 表格依路段、時段的自然順序排，不照筆畫
         df[col] = pd.Categorical(df[col], categories=cats, ordered=True)
@@ -197,12 +162,10 @@ def _job(args):
     t0 = time.time()
     name = f"{fold[0]}_{cfg}_s{seed}.npz"
     if a.models_from:   # 換路測試：沿用別條路訓練好的模型，這條路不訓練（標準化仍用這條路自己的訓練段）
-        with np.load(Path(a.models_from) / name) as z:
-            g = {k: z[k] for k in KEYS}
+        g = load_params(Path(a.models_from) / name)
     else:
         g = train_fedavg(clients, a, cfg == "dp", seed)
-        (Path(a.out) / "models").mkdir(parents=True, exist_ok=True)
-        np.savez(Path(a.out) / "models" / name, **g)
+        np.savez(make_out(Path(a.out) / "models") / name, **g)
     df = errors_frame(g, clients)
     df["fold"], df["config"], df["seed"] = fold[0], cfg, seed
     print(f"{fold[0]:5s} {cfg:5s} seed={seed}  VD={len(clients)}  MAE={df['err'].mean():.3f}  "
@@ -221,48 +184,26 @@ GROUPINGS = {
 }
 
 
-def day_bootstrap(diff_by_day: np.ndarray, n_by_day: np.ndarray, rng: np.random.Generator, b: int = 2000):
-    """按天重抽：每天的誤差差值總和與樣本數一起抽，回傳平均差值的 95% 區間。"""
-    k = len(diff_by_day)
-    if k < 2:
-        return float("nan"), float("nan")
-    idx = rng.integers(0, k, size=(b, k))
-    stats = diff_by_day[idx].sum(1) / np.maximum(n_by_day[idx].sum(1), 1)
-    return float(np.percentile(stats, 2.5)), float(np.percentile(stats, 97.5))
-
-
 def summarize(all_df: pd.DataFrame, seed_list: list[int]) -> pd.DataFrame:
     """每個（切法、設定、分組）：各 seed MAE、naive、改善幅度、贏 naive 的 seed 數、按天 bootstrap 的差值區間。"""
     rows = []
     rng = np.random.default_rng(0)
     for (fold, cfg), df in all_df.groupby(["fold", "config"], sort=False):
-        # 同一個測試樣本在各 seed 都一樣（資料不變、只換初始化與取樣）：先把各 seed 的誤差並排
         base = df[df["seed"] == seed_list[0]].reset_index(drop=True)
-        errs = np.stack([df[df["seed"] == s]["err"].to_numpy() for s in seed_list], 1)
-        base["err_mean"] = errs.mean(1)
-        for s_i, s in enumerate(seed_list):
-            base[f"err_s{s}"] = errs[:, s_i]
-        base["jam"] = base["y"] < JAM_KMH
+        errs = stack_seeds(df, seed_list, "err")
         for gname, cols in GROUPINGS.items():
-            groups = [((), base)] if not cols else base.groupby(cols, sort=True, observed=True)
-            for key, sub in groups:
+            for key, sub in base.groupby(cols, sort=True, observed=True) if cols else [((), base)]:
                 key = key if isinstance(key, tuple) else (key,)
-                per_seed = [float(sub[f"err_s{s}"].mean()) for s in seed_list]
-                nv = float(sub["err_naive"].mean())
-                by_day = sub.assign(d=sub["err_mean"] - sub["err_naive"]).groupby("date")["d"].agg(["sum", "count"])
-                lo, hi = day_bootstrap(by_day["sum"].to_numpy(), by_day["count"].to_numpy(), rng)
-                jam = sub[sub["jam"]]
+                err = errs[sub.index]
+                naive, jam = sub["err_naive"].to_numpy(float), (sub["y"] < JAM_KMH).to_numpy()
+                s = score(err, naive)
+                lo, hi = day_ci(err.mean(1) - naive, sub["date"], rng)
                 rows.append({
                     "fold": fold, "config": cfg, "grouping": gname, "group": "／".join(map(str, key)) or "全部",
-                    "n": len(sub), "days": len(by_day), "vds": sub["vdid"].nunique(),
-                    "mae": float(np.mean(per_seed)), "mae_seeds": " / ".join(f"{m:.3f}" for m in per_seed),
-                    "naive": nv, "improve_pct": 100 * (1 - np.mean(per_seed) / nv) if nv else float("nan"),
-                    "seeds_beat_naive": sum(m < nv for m in per_seed),
-                    "diff": float(np.mean(per_seed)) - nv, "diff_lo": lo, "diff_hi": hi,
-                    "jam_share": float(sub["jam"].mean()),
-                    "jam_mae": float(jam["err_mean"].mean()) if len(jam) else float("nan"),
-                    "jam_naive": float(jam["err_naive"].mean()) if len(jam) else float("nan"),
-                })
+                    "n": len(sub), "days": sub["date"].nunique(), "vds": sub["vdid"].nunique(), **s,
+                    "diff": s["mae"] - s["naive"], "diff_lo": lo, "diff_hi": hi, "jam_share": jam.mean(),
+                    "jam_mae": err[jam].mean() if jam.any() else float("nan"),
+                    "jam_naive": naive[jam].mean() if jam.any() else float("nan")})
     return pd.DataFrame(rows)
 
 
@@ -303,30 +244,16 @@ def markdown(summary: pd.DataFrame, vd: pd.DataFrame, a) -> str:
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("--data-dir", required=True)
-    p.add_argument("--out", default="results/nationwide")
-    p.add_argument("--folds", nargs="+", default=["main", "w3", "w4"])
     p.add_argument("--configs", nargs="+", default=["dp", "nodp"], choices=["dp", "nodp"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--local-epochs", type=int, default=1)
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--lr", type=float, default=0.2)
-    p.add_argument("--sigma", type=float, default=1.1)
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--nodp-grad-clip", type=float, default=1.0,
-                   help="無 DP 對照組的整批梯度範數上限（0 = 不裁剪；lr 0.2 不裁剪時 256 台有 seed 發散成 NaN）")
-    p.add_argument("--hidden", type=int, default=32)
-    p.add_argument("--lookback", type=int, default=12)
-    p.add_argument("--calendar", default="tod")
-    p.add_argument("--workers", type=int, default=4)
     p.add_argument("--models-from", help="另一次執行的 <out>/models；給了就不訓練，直接拿那些模型測這份資料")
+    add_options(p, {"nodp_grad_clip": "無 DP 對照組的整批梯度範數上限（0 = 不裁剪；lr 0.2 不裁剪時 256 台有 seed 發散成 NaN）"},
+                out="results/nationwide", folds=["main", "w3", "w4"], seeds=[1, 2, 3], nodp_grad_clip=1.0, workers=4, **FED)
     a = p.parse_args(argv)
     data_dir = Path(a.data_dir).resolve()
     a.n_vd = len(load_manifest(data_dir)["clients"])
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = make_out(a.out)
 
     folds = [parse_fold(f) for f in a.folds]
     jobs = [(str(data_dir), f, c, s, a) for f in folds for c in a.configs for s in a.seeds]
@@ -334,16 +261,9 @@ def main(argv=None):
         frames = pool.map(_job, jobs, chunksize=1)
     all_df = pd.concat(frames, ignore_index=True)
 
-    summary = summarize(all_df, a.seeds)
-    vd = per_vd(all_df)
-    summary.to_csv(out / "groups.csv", index=False, encoding="utf-8")
-    vd.to_csv(out / "per_vd.csv", index=False, encoding="utf-8")
+    summary, vd = summarize(all_df, a.seeds), per_vd(all_df)
     md = markdown(summary, vd, a)
-    (out / "summary.md").write_text(md, encoding="utf-8")
-    cfg = {k: v for k, v in vars(a).items()}
-    cfg["folds_resolved"] = [list(f) for f in folds]
-    cfg["data_dir"] = str(data_dir)
-    (out / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    save_report(out, md, vars(a) | {"folds_resolved": folds, "data_dir": str(data_dir)}, groups=summary, per_vd=vd)
     print(md)
 
 

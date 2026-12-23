@@ -15,11 +15,9 @@ Flower 版訓練的模型存成 <out>/globals/<切法>_s<seed>.npz 後，只跑 
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
-import sys
 import time
+from functools import lru_cache
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -29,15 +27,13 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-
+from evalkit import (FED, JAM_KMH, add_options, day_ci, load_params, make_out, parser, sample_info, save_report,  # noqa: E402
+                     score, stack_seeds)
 from data import load_manifest, read_vd_csv  # noqa: E402
 from edge_numpy import W0, predict  # noqa: E402
 from mec import vd_direction, vd_km  # noqa: E402
-from nationwide_eval import JAM_KMH, day_bootstrap, parse_fold, region, time_band, train_fedavg  # noqa: E402
-from weak_spot_fix import cells, load_fold, local_finetune, select_mask  # noqa: E402
+from nationwide_eval import load_fold, local_finetune, parse_fold, train_fedavg  # noqa: E402
+from weak_spot_fix import cells, select_mask  # noqa: E402
 
 RAW = ["base", "ft", "ft+sel", "ft+selval", "ftL1", "ftx5", "ftx5+nb", "ftx5+nb5"]
 GATED = ["base", "ft", "ftx5", "ftx5+nb"]          # 另外各出一個「最後一筆 < 60 就用 naive」的版本（+gate60）
@@ -120,14 +116,13 @@ def pick_gate(val: pd.DataFrame) -> tuple[float, float]:
     return max(((v, d) for v in SPEED_GRID for d in DROP_GRID), key=lambda t: g[(last < t[0]) | (tr <= t[1])].sum())
 
 
-_CACHE: dict = {}
+@lru_cache(None)
+def _load(data_dir: str, fold: tuple, lookback: int, calendar: str) -> list[dict]:
+    return load_fold(Path(data_dir), fold, lookback, calendar)
 
 
 def _clients(data_dir: str, fold: tuple, a) -> list[dict]:
-    key = (data_dir, fold)
-    if key not in _CACHE:
-        _CACHE[key] = load_fold(Path(data_dir), fold, a.lookback, a.calendar)
-    return _CACHE[key]
+    return _load(data_dir, fold, a.lookback, a.calendar)
 
 
 def global_path(out: Path, fold: str, seed: int) -> Path:
@@ -147,46 +142,43 @@ def _train_job(args):
     print(f"訓練 {path.name} {time.time() - t0:.0f}s", flush=True)
 
 
+def vd_series(data_dir: str, vdid: str) -> pd.DataFrame:
+    """一台 VD 的完整時間序列（以時間為索引）。"""
+    file = next(c["file"] for c in load_manifest(data_dir)["clients"] if c["vdid"] == vdid)
+    return read_vd_csv(Path(data_dir) / file).set_index("time")
+
+
+def sample_cols(d: dict) -> dict:
+    """一台 VD 每個測試樣本的分組欄位、實際車速、最後一筆與 15 分鐘變化（km/h）。"""
+    s, X = sample_info(d), d["X_test"]
+    return {"vdid": s["vdid"], "north": (s["region"], s["dir"]) == ("北段", "北向"), "band": s["band"], "time": s["time"],
+            "date": s["date"], "y": d["y_test"] * d["std"] + d["mean"], "last": X[:, -1] * d["std"] + d["mean"],
+            "trend": (X[:, -1] - X[:, -4]) * d["std"]}
+
+
 def _eval_job(args):
     """一個（切法, seed）的一段 VD；同一組 VD 分段平行。"""
     data_dir, fold, seed, part, a = args
     clients = _clients(data_dir, fold, a)
-    g = dict(np.load(global_path(Path(a.out), fold[0], seed)))
+    g = load_params(global_path(Path(a.out), fold[0], seed))
     ids = [d["vdid"] for d in clients]
     nbs = neighbors(ids)
-    files = {c["vdid"]: c["file"] for c in load_manifest(Path(data_dir))["clients"]}
-    ser = {}
 
+    @lru_cache(None)
     def series(j):
-        if j is None:
-            return None
-        if j not in ser:
-            df = read_vd_csv(Path(data_dir) / files[ids[j]])
-            s = pd.Series(df["speed"].to_numpy(float), pd.DatetimeIndex(pd.to_datetime(df["time"])))
-            ser[j] = (s - clients[j]["mean"]) / clients[j]["std"]
-        return ser[j]
+        return None if j is None else (vd_series(data_dir, ids[j])["speed"] - clients[j]["mean"]) / clients[j]["std"]
 
     parts, vals = [], []
     for pid in range(part, len(clients), a.parts):
         d = clients[pid]
-        sn = [series(j) for j in nbs[pid]]
-        nb = tuple(neighbor_features(d[t], sn) for t in ("t_train", "t_test"))
-        y = d["y_test"] * d["std"] + d["mean"]
-        tt = pd.DatetimeIndex(d["t_test"])
-        km = vd_km(d["vdid"])
-        cols = {"vdid": d["vdid"], "north": region(km) == "北段" and vd_direction(d["vdid"]) == "N",
-                "band": time_band(tt.hour + tt.minute / 60), "time": tt, "date": tt.normalize(), "y": y,
-                "last": d["X_test"][:, -1] * d["std"] + d["mean"],
-                "trend": (d["X_test"][:, -1] - d["X_test"][:, -4]) * d["std"]}
+        nb = tuple(neighbor_features(d[t], [series(j) for j in nbs[pid]]) for t in ("t_train", "t_test"))
         nb_std = np.array([clients[j]["std"] if j is not None else 1.0 for j in nbs[pid] for _ in range(2)])
         preds, val = vd_preds(g, d, nb, nb_std, a, seed, pid)
         vals.append(val)
-        for m, pr in preds.items():
-            cols[f"e_{m}"] = (pr - y).astype(np.float32)
-        parts.append(pd.DataFrame(cols))
-    df = pd.concat(parts, ignore_index=True)
-    df["fold"], df["seed"] = fold[0], seed
-    return df, pd.concat(vals).assign(fold=fold[0], seed=seed)
+        cols = sample_cols(d)
+        parts.append(pd.DataFrame(cols | {f"e_{m}": (p - cols["y"]).astype(np.float32) for m, p in preds.items()}))
+    tag = {"fold": fold[0], "seed": seed}
+    return pd.concat(parts, ignore_index=True).assign(**tag), pd.concat(vals).assign(**tag)
 
 
 def add_gates(df: pd.DataFrame, val: pd.DataFrame) -> dict:
@@ -222,30 +214,26 @@ def summarize(df: pd.DataFrame, seeds: list[int], methods=METHODS, pair_list=PAI
     """回傳（各組各方法對 naive、PAIRS 的配對差）；區間是 seed 平均後按天重抽 95%。"""
     rows, pairs, rng = [], [], np.random.default_rng(0)
     for fold, f in df.groupby("fold", sort=False):
-        by = [f[f["seed"] == s].sort_values(["vdid", "time"]).reset_index(drop=True) for s in seeds]
-        ref = by[0]
-        assert all((b["y"].to_numpy() == ref["y"].to_numpy()).all() for b in by)
-        ae = {m: np.stack([b[f"e_{m}"].abs().to_numpy(float) for b in by]) for m in ["naive"] + methods}
-
-        def ci(diff, mask):
-            g = pd.DataFrame({"d": diff[mask], "date": ref["date"][mask]}).groupby("date")["d"].agg(["sum", "count"])
-            return day_bootstrap(g["sum"].to_numpy(), g["count"].to_numpy(), rng)
-
+        f = f.sort_values(["vdid", "time"])
+        ref = f[f["seed"] == seeds[0]].reset_index(drop=True)
+        assert (stack_seeds(f, seeds, "y") == ref[["y"]].to_numpy()).all()
+        ae = {m: np.abs(stack_seeds(f, seeds, f"e_{m}")) for m in ["naive"] + methods}
         for gname, fn in groups.items():
             k = np.asarray(fn(ref))
-            nv = ae["naive"][0][k].mean()
+            date, naive = ref["date"][k], ae["naive"][k, 0]
+            head = {"fold": fold, "group": gname}
             for m in methods:
-                per = ae[m][:, k].mean(1)
-                lo, hi = ci((ae[m] - ae["naive"]).mean(0), k)
-                rows.append({"fold": fold, "group": gname, "share": k.mean(), "n": int(k.sum()),
-                             "vds": ref["vdid"][k].nunique(), "days": ref["date"][k].nunique(), "method": m, "mae": per.mean(),
-                             "naive": nv, "improve_pct": 100 * (1 - per.mean() / nv), "seeds_beat": int((per < nv).sum()),
-                             "vs_naive": per.mean() - nv, "lo": lo, "hi": hi})
+                s = score(ae[m][k], naive)
+                lo, hi = day_ci((ae[m] - ae["naive"])[k].mean(1), date, rng)
+                rows.append({**head, "share": k.mean(), "n": int(k.sum()), "vds": ref["vdid"][k].nunique(),
+                             "days": date.nunique(), "method": m, "mae": s["mae"], "naive": s["naive"],
+                             "improve_pct": s["improve_pct"], "seeds_beat": s["seeds_beat_naive"],
+                             "vs_naive": s["mae"] - s["naive"], "lo": lo, "hi": hi})
             for m, r in pair_list:
-                per = (ae[m] - ae[r])[:, k].mean(1)
-                lo, hi = ci((ae[m] - ae[r]).mean(0), k)
-                pairs.append({"fold": fold, "group": gname, "pair": f"{m} − {r}", "diff": per.mean(), "lo": lo, "hi": hi,
-                              "seeds": " / ".join(f"{v:+.4f}" for v in per)})
+                diff = (ae[m] - ae[r])[k]
+                lo, hi = day_ci(diff.mean(1), date, rng)
+                pairs.append({**head, "pair": f"{m} − {r}", "diff": diff.mean(), "lo": lo, "hi": hi,
+                              "seeds": " / ".join(f"{v:+.4f}" for v in diff.mean(0))})
     return pd.DataFrame(rows), pd.DataFrame(pairs)
 
 
@@ -265,25 +253,24 @@ def markdown(s: pd.DataFrame, p: pd.DataFrame, methods=METHODS, title="弱點改
     return "\n".join(out)
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data-dir", required=True)
-    p.add_argument("--out", default="results/weak_spot_v2")
-    p.add_argument("--stage", choices=["train", "eval", "all"], default="all")
-    p.add_argument("--folds", nargs="+", default=["main", "w3", "w4"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--val-days", type=int, default=7, help="selval 的驗證段；7 天才同時有平日與假日")
-    p.add_argument("--ft-epochs", type=int, default=2)
-    p.add_argument("--ft-lr", type=float, default=0.05)
-    p.add_argument("--workers", type=int, default=9)
-    p.set_defaults(local_epochs=1, batch_size=64, lr=0.2, sigma=1.1, clip=1.0, hidden=32, lookback=12, calendar="tod")
-    a = p.parse_args(argv)
-    data_dir, out = str(Path(a.data_dir).resolve()), Path(a.out)
-    (out / "globals").mkdir(parents=True, exist_ok=True)
-    folds = [parse_fold(f) for f in a.folds]
-    runs = [(data_dir, f, s) for f in folds for s in a.seeds]
+def plan_runs(a) -> tuple[Path, list[tuple]]:
+    """建輸出資料夾，列出每個（資料, 切法, seed）；行程比組合多時，每組的 VD 再分 a.parts 段平行。"""
+    data_dir = str(Path(a.data_dir).resolve())
+    runs = [(data_dir, parse_fold(f), s) for f in a.folds for s in a.seeds]
     a.parts = max(1, -(-a.workers // len(runs)))
+    return make_out(a.out), runs
+
+
+def main(argv=None):
+    p = parser(__doc__)
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--stage", choices=["train", "eval", "all"], default="all")
+    add_options(p, {"val_days": "selval 的驗證段；7 天才同時有平日與假日"}, out="results/weak_spot_v2",
+                folds=["main", "w3", "w4"], seeds=[1, 2, 3], rounds=20, val_days=7, ft_epochs=2, ft_lr=0.05, workers=9)
+    p.set_defaults(**{k: v for k, v in FED.items() if k != "rounds"})
+    a = p.parse_args(argv)
+    out, runs = plan_runs(a)
+    make_out(out / "globals")
     with Pool(a.workers) as pool:
         if a.stage != "eval":
             pool.map(_train_job, [(*r, a) for r in runs], chunksize=1)
@@ -294,11 +281,8 @@ def main(argv=None):
     picked = add_gates(df, pd.concat([v for _, v in frames], ignore_index=True))
     df.to_pickle(out / "errors.pkl")
     summary, pairs = summarize(df, a.seeds)
-    summary.to_csv(out / "groups.csv", index=False, encoding="utf-8")
-    pairs.to_csv(out / "pairs.csv", index=False, encoding="utf-8")
     md = markdown(summary, pairs)
-    (out / "summary.md").write_text(md, encoding="utf-8")
-    (out / "config.json").write_text(json.dumps({**vars(a), "gateval（車速, 降幅）": picked}, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    save_report(out, md, vars(a) | {"gateval（車速, 降幅）": picked}, groups=summary, pairs=pairs)
     print(md, picked, sep="\n")
 
 

@@ -17,9 +17,6 @@
 """
 from __future__ import annotations
 
-import argparse
-import json
-import sys
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -27,21 +24,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from edge_numpy import predict  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
-from nationwide_eval import JAM_KMH, KEYS, day_bootstrap, load_fold, parse_fold, region, time_band  # noqa: E402
-from weak_spot_fix import local_finetune  # noqa: E402
+from evalkit import JAM_KMH, add_options, day_ci, load_params, make_out, parser, sample_info, save_report, score
+from edge_numpy import predict
+from nationwide_eval import load_fold, local_finetune, parse_fold
 
 SHARP_KMH = 15.0
 MIN_VDS, MIN_N, MIN_DAYS = 10, 1000, 3   # 低於任一項就標「樣本少」
 GROUPS = {
     "全部": lambda d: np.ones(len(d), bool),
-    "北段北向": lambda d: (d["region"] == "北段") & (d["dir"] == "N"),
-    "北段南向": lambda d: (d["region"] == "北段") & (d["dir"] == "S"),
+    "北段北向": lambda d: (d["region"] == "北段") & (d["dir"] == "北向"),
+    "北段南向": lambda d: (d["region"] == "北段") & (d["dir"] == "南向"),
     "中段": lambda d: d["region"] == "中段",
     "南段": lambda d: d["region"] == "南段",
     "晨峰": lambda d: d["band"] == "晨峰",
@@ -56,25 +48,19 @@ GROUPS = {
 def _job(args):
     road, data_dir, fold, seed, models, a = args
     t0 = time.time()
-    params = {}
-    for name, folder in models.items():
-        with np.load(Path(folder) / f"{fold[0]}_dp_s{seed}.npz") as z:
-            params[name] = {k: z[k] for k in KEYS}
+    params = {name: load_params(Path(folder) / f"{fold[0]}_dp_s{seed}.npz") for name, folder in models.items()}
     parts = []
     for pid, d in enumerate(load_fold(Path(data_dir), fold, a.lookback, a.calendar)):
         kmh = lambda z: (z * d["std"] + d["mean"]).astype(np.float32)  # noqa: B023,E731
         y, raw = kmh(d["y_test"]), kmh(d["X_test"][:, -a.lookback:])
-        tt = pd.DatetimeIndex(d["t_test"])
-        cols = {"y": y, "last": raw[:, -1], "trend": raw[:, -1] - raw[:, -4], "date": tt.normalize(),
-                "band": time_band(tt.hour + tt.minute / 60), "e_naive": np.abs(raw[:, -1] - y)}
+        info = {k: v for k, v in sample_info(d).items() if k not in ("time", "km")}
+        cols = {**info, "y": y, "last": raw[:, -1], "trend": raw[:, -1] - raw[:, -4], "e_naive": np.abs(raw[:, -1] - y)}
         for name, g in params.items():
             rng = np.random.default_rng([seed, pid, 999])   # 每個模型同一組微調批次，才是配對比較
             ft = local_finetune(dict(g), d["X_train"], d["y_train"], a.ft_epochs, a.batch_size, a.ft_lr, rng)
             cols[f"{name}|raw"] = np.abs(kmh(predict(g, d["X_test"])) - y)
             cols[f"{name}|ft"] = np.abs(kmh(predict(ft, d["X_test"])) - y)
-        f = pd.DataFrame(cols)
-        f["vdid"], f["region"], f["dir"] = d["vdid"], region(vd_km(d["vdid"])), vd_direction(d["vdid"])
-        parts.append(f)
+        parts.append(pd.DataFrame(cols))
     df = pd.concat(parts, ignore_index=True).astype({c: "category" for c in ("vdid", "band", "region", "dir")})
     print(f"{road} {fold[0]} seed={seed} VD={len(parts)} " +
           " ".join(f"{c}={df[c].mean():.3f}" for c in df if c == "e_naive" or "|" in c) +
@@ -82,33 +68,26 @@ def _job(args):
     return df
 
 
-def ci(sub: pd.DataFrame, diff: np.ndarray, rng) -> tuple[float, float]:
-    g = pd.DataFrame({"date": sub["date"].to_numpy(), "d": diff}).groupby("date")["d"].agg(["sum", "count"])
-    return day_bootstrap(g["sum"].to_numpy(), g["count"].to_numpy(), rng)
-
-
 def summarize(road: str, fold: str, frames: list[pd.DataFrame], own: str) -> list[dict]:
     """frames：同一條路、同一切法，各 seed 一份（列順序相同）。own＝這條路自己訓練的模型名稱。"""
     rng, base, rows = np.random.default_rng(0), frames[0], []
     models = [c for c in base if "|" in c]
-    errs = {m: np.stack([f[m].to_numpy() for f in frames], 1) for m in models}
+    errs = {m: np.stack([f[m].to_numpy(float) for f in frames], 1) for m in models}
     for gname, fn in GROUPS.items():
         mask = np.asarray(fn(base))
         sub = base[mask]
         if not len(sub):
             continue
-        nv = sub["e_naive"].to_numpy()
+        nv = sub["e_naive"].to_numpy(float)
         days, vds = sub["date"].nunique(), sub["vdid"].nunique()
         for m in models:
             name, stage = m.split("|")
             e, o = errs[m][mask], errs[f"{own}|{stage}"][mask]
-            lo, hi = ci(sub, e.mean(1) - nv, rng)
-            olo, ohi = ci(sub, (e - o).mean(1), rng) if name != own else (0.0, 0.0)
+            lo, hi = day_ci(e.mean(1) - nv, sub["date"], rng)
+            olo, ohi = day_ci((e - o).mean(1), sub["date"], rng) if name != own else (0.0, 0.0)
             rows.append({
                 "road": road, "fold": fold, "group": gname, "model": name, "stage": stage, "vds": vds, "n": len(sub),
-                "days": days, "small": vds < MIN_VDS or len(sub) < MIN_N or days < MIN_DAYS,
-                "mae": e.mean(), "mae_seeds": " / ".join(f"{v:.3f}" for v in e.mean(0)), "naive": nv.mean(),
-                "improve_pct": 100 * (1 - e.mean() / nv.mean()), "seeds_beat_naive": int((e.mean(0) < nv.mean()).sum()),
+                "days": days, "small": vds < MIN_VDS or len(sub) < MIN_N or days < MIN_DAYS, **score(e, nv),
                 "vs_naive_lo": lo, "vs_naive_hi": hi, "vs_own": (e - o).mean(), "vs_own_lo": olo, "vs_own_hi": ohi,
                 "seeds_beat_own": int((e.mean(0) < o.mean(0)).sum())})
     return rows
@@ -132,25 +111,17 @@ def markdown(s: pd.DataFrame, n_seeds: int) -> str:
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     pair = lambda s: tuple(s.split("=", 1))  # noqa: E731
     p.add_argument("--roads", nargs="+", type=pair, required=True, help="名稱=資料夾；名稱要和自己訓練的模型同名")
     p.add_argument("--models", nargs="+", type=pair, required=True, help="名稱=<out>/models")
     p.add_argument("--out", required=True)
-    p.add_argument("--folds", nargs="+", default=["main", "w3", "w4"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--ft-epochs", type=int, default=2)
-    p.add_argument("--ft-lr", type=float, default=0.05)
-    p.add_argument("--lookback", type=int, default=12)
-    p.add_argument("--calendar", default="tod")
-    p.add_argument("--workers", type=int, default=4)
+    add_options(p, folds=["main", "w3", "w4"], seeds=[1, 2, 3], batch_size=64, ft_epochs=2, ft_lr=0.05, lookback=12,
+                calendar="tod", workers=4)
     a = p.parse_args(argv)
     models = dict(a.models)
     if missing := [r for r, _ in a.roads if r not in models]:
         p.error(f"--models 缺少這些路自己訓練的模型：{missing}")
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
     keys = [(r, d, parse_fold(f)) for r, d in a.roads for f in a.folds]
     jobs = [(r, d, f, s, models, a) for r, d, f in keys for s in a.seeds]
     rows, buf = [], []
@@ -161,9 +132,7 @@ def main(argv=None):
                 rows += summarize(job[0], job[2][0], buf, job[0])
                 buf = []
     s = pd.DataFrame(rows)
-    s.to_csv(out / "groups.csv", index=False, encoding="utf-8")
-    (out / "summary.md").write_text(markdown(s, len(a.seeds)), encoding="utf-8")
-    (out / "config.json").write_text(json.dumps(vars(a), ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    save_report(make_out(a.out), markdown(s, len(a.seeds)), vars(a), groups=s)
 
 
 if __name__ == "__main__":
