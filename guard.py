@@ -9,9 +9,11 @@
 """
 from __future__ import annotations
 
+import io
 import math
 import re
 import time
+from functools import lru_cache
 from typing import Callable, Iterable
 
 from collections import Counter, deque
@@ -42,7 +44,17 @@ def npy_header(data: bytes) -> tuple[tuple, np.dtype] | None:
     """自己解析 Array 資料裡的 npy 標頭，回傳 (形狀, 型別)；格式錯、Fortran 順序、物件型別或總長度不等於標頭＋資料時回傳 None。
     np.load（Array.numpy()）會照這個標頭先配置記憶體才讀資料，一百多 bytes 的標頭就能要 4 TB；
     長度剛好相符時，配置量就不會超過實際收到的 bytes。Array.shape／dtype 欄位是傳送方另外填的，不能信。"""
-    import io
+    # 標頭只有少數幾種，解析（ast.literal_eval）卻比讀資料慢得多：依標頭的位元組記住結果，總長度仍逐份檢查
+    size = int.from_bytes(data[8:10], "little") + 10 if data[6:7] == b"\x01" else len(data)
+    head = _parse_npy_header(bytes(data[:size])) if size <= 1024 else _parse_npy_header.__wrapped__(data)
+    if head is None or len(data) != head[2] + head[1].itemsize * math.prod(head[0]):
+        return None
+    return head[:2]
+
+
+@lru_cache(maxsize=256)
+def _parse_npy_header(data: bytes) -> tuple[tuple, np.dtype, int] | None:
+    """回傳 (形狀, 型別, 資料開始的位置)；不檢查總長度。"""
     f = io.BytesIO(data)
     try:
         major, minor = np.lib.format.read_magic(f)
@@ -54,10 +66,9 @@ def npy_header(data: bytes) -> tuple[tuple, np.dtype] | None:
         return None
     # 負的維度、int64 乘積溢位都會讓長度看似相符，接著 np.load 丟例外；用 Python 整數相乘不會溢位
     # 只收數值型別：字串、結構型別形狀對也轉不成 float，聚合或評分時丟例外讓整輪當掉
-    if (fortran or dtype.hasobject or dtype.kind not in "fiub" or any(d < 0 for d in shape)
-            or len(data) != f.tell() + dtype.itemsize * math.prod(shape)):
+    if fortran or dtype.hasobject or dtype.kind not in "fiub" or any(d < 0 for d in shape):
         return None
-    return tuple(shape), dtype
+    return tuple(shape), dtype, f.tell()
 
 
 def _array_record(arrays: dict) -> ArrayRecord:

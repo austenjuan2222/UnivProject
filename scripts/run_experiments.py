@@ -5,12 +5,14 @@
   python scripts/run_experiments.py --rounds 30 --sigmas 0.8 1.1 1.5
   python scripts/run_experiments.py --sigmas 0.8 1.1 1.5 --seeds 1 2 3   # 每個設定重複 3 個 seed
   python scripts/run_experiments.py --smoke                 # 合成資料、2 輪，檢查輸出
+  python scripts/run_experiments.py --engine flower         # 指定用 Flower＋Ray（預設 auto：有裝 numba 就用快速引擎）
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import datetime as dt
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -64,8 +66,15 @@ def _flwr_exe() -> str:
     return found
 
 
+def pick_engine(engine: str) -> str:
+    """auto：有 numba 就用快速引擎（fast_engine.py，結果只差浮點捨入），沒有就用 Flower＋Ray。"""
+    if engine != "auto":
+        return engine
+    return "fast" if importlib.util.find_spec("numba") else "flower"
+
+
 def run_batch(data_dir: Path, results_dir: Path, rounds: int, sigmas, skip_nodp=False,
-              extra="", num_cpus=1.0, seeds=None, client_sigmas=()) -> Path:
+              extra="", num_cpus=1.0, seeds=None, client_sigmas=(), engine="auto") -> Path:
     from setup_flwr_home import main as setup_home
 
     flwr_home = ROOT / ".flwr_home"
@@ -78,11 +87,20 @@ def run_batch(data_dir: Path, results_dir: Path, rounds: int, sigmas, skip_nodp=
     env = dict(os.environ, FLWR_HOME=str(flwr_home), PYTHONUTF8="1")
     # 讓 flwr 啟動的 flower-simulation 也找得到同一個 venv
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
-    flwr = _flwr_exe()
-    for name, cfg in build_runs(n, rounds, data_dir, batch, sigmas, skip_nodp, extra, seeds,
-                                client_sigmas):
+    runs = build_runs(n, rounds, data_dir, batch, sigmas, skip_nodp, extra, seeds, client_sigmas)
+    engine = pick_engine(engine)
+    print(f"引擎：{engine}", flush=True)
+    if engine == "fast":
+        sys.path.insert(0, str(ROOT))
+        from fast_engine import run as run_one
+    else:
+        flwr = _flwr_exe()
+
+        def run_one(cfg):
+            subprocess.run([flwr, "run", str(ROOT), "local", "--run-config", cfg], check=True, env=env)
+    for name, cfg in runs:
         print(f"=== {name} ===", flush=True)
-        subprocess.run([flwr, "run", str(ROOT), "local", "--run-config", cfg], check=True, env=env)
+        run_one(cfg)
 
     from plot_results import main as plot_main
     plot_main([str(batch)])
@@ -107,7 +125,7 @@ def check_smoke_outputs(batch: Path, rounds: int, n_clients: int, sigma: str) ->
     return eps
 
 
-def smoke() -> None:
+def smoke(engine: str = "auto") -> None:
     from make_synthetic_vd import make
     from vd_preprocess import preprocess
 
@@ -115,7 +133,7 @@ def smoke() -> None:
     shutil.rmtree(tmp, ignore_errors=True)
     make(tmp / "raw", days=3, num_vds=3)
     preprocess(tmp / "raw", tmp / "processed", pattern="N1", n=3)
-    batch = run_batch(tmp / "processed", tmp / "results", rounds=2, sigmas=["1.1"])
+    batch = run_batch(tmp / "processed", tmp / "results", rounds=2, sigmas=["1.1"], engine=engine)
     eps = check_smoke_outputs(batch, rounds=2, n_clients=3, sigma="1.1")
     print(f"SMOKE TEST OK  ε 逐輪：{eps}  輸出：{batch}")
 
@@ -133,13 +151,15 @@ def main(argv=None):
     p.add_argument("--skip-nodp", action="store_true")
     p.add_argument("--num-cpus", type=float, default=1.0)
     p.add_argument("--extra", default="", help='例如 "learning-rate=0.02 local-epochs=2"')
+    p.add_argument("--engine", choices=("auto", "fast", "flower"), default="auto",
+                   help="fast＝同一行程的快速引擎（需要 numba）；flower＝原本的 Flower＋Ray 模擬")
     p.add_argument("--smoke", action="store_true", help="用合成資料跑 2 輪並檢查輸出")
     a = p.parse_args(argv)
     if a.smoke:
-        smoke()
+        smoke(a.engine)
         return
     run_batch(Path(a.data_dir).resolve(), Path(a.results_dir).resolve(), a.rounds, a.sigmas,
-              a.skip_nodp, a.extra, a.num_cpus, a.seeds, a.client_sigmas)
+              a.skip_nodp, a.extra, a.num_cpus, a.seeds, a.client_sigmas, a.engine)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import os
 import secrets
 import struct
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -369,9 +370,18 @@ def sign_model(priv: Ed25519PrivateKey, arrays: dict, rnd: int, run: int = 0) ->
 
 def verify_model(pub: Ed25519PublicKey, arrays: dict, rnd: int, sig: str, run: int = 0) -> bool:
     try:
-        pub.verify(bytes.fromhex(sig), _payload(arrays, f"global|{int(run)}|{rnd}"))
+        return _ed25519_ok(pub.public_bytes_raw(), bytes.fromhex(sig), _payload(arrays, f"global|{int(run)}|{rnd}"))
+    except ValueError:
+        return False
+
+
+@lru_cache(maxsize=64)
+def _ed25519_ok(pub: bytes, sig: bytes, msg: bytes) -> bool:
+    """同一輪每台 VD 驗的是同一把公鑰、同一份內容、同一個簽章；模擬時共用一個行程，算一次就好。"""
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(sig, msg)
         return True
-    except (InvalidSignature, ValueError):
+    except InvalidSignature:
         return False
 
 

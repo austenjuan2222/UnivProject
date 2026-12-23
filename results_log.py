@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import io
 import json
 import math
 import time
@@ -78,13 +79,24 @@ def make_run_name(cfg: dict) -> str:
     return f"nodp_{stamp}"
 
 
-def _write_csv(path: Path, fields, rows):
+def _csv_line(values) -> str:
+    buf = io.StringIO()
+    csv.writer(buf).writerow(values)
+    return buf.getvalue()
+
+
+def _write_csv(path: Path, fields, rows, cache: dict | None = None):
+    """cache：上次寫過的列（鍵是列的順序）。整份檔案每次都重寫，但內容沒變的列不必重新轉成文字。"""
+    cache = {} if cache is None else cache
+    lines = [_csv_line(fields)]
+    for i, r in enumerate(rows):
+        old = cache.get(i)
+        if old is None or old[0] != r:
+            old = cache[i] = (dict(r), _csv_line([r.get(k) for k in fields]))  # csv 把 None 寫成空字串
+        lines.append(old[1])
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-        w.writeheader()
-        for r in rows:
-            w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in fields})
+        f.write("".join(lines))
     for attempt in range(20):
         try:
             tmp.replace(path)
@@ -108,6 +120,7 @@ class RunLogger:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.rounds: dict[int, dict] = {}
         self.clients: dict[tuple[int, int], dict] = {}
+        self._lines: tuple[dict, dict] = ({}, {})  # metrics.csv、clients.csv 已轉好的列
         meta = {"started_at": dt.datetime.now().isoformat(timespec="seconds"),
                 "run_config": dict(config)}
         meta.update(extra or {})
@@ -199,6 +212,6 @@ class RunLogger:
 
     def _flush(self):
         _write_csv(self.dir / "metrics.csv", ROUND_FIELDS,
-                   [self.rounds[k] for k in sorted(self.rounds)])
+                   [self.rounds[k] for k in sorted(self.rounds)], self._lines[0])
         _write_csv(self.dir / "clients.csv", CLIENT_FIELDS,
-                   [self.clients[k] for k in sorted(self.clients)])
+                   [self.clients[k] for k in sorted(self.clients)], self._lines[1])

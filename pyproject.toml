@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+fast = ["numba", "scipy"]  # 快速引擎（fast_engine.py）；沒裝就用 Flower＋Ray
 
 [tool.setuptools]
 py-modules = [
@@ -27,6 +28,7 @@ py-modules = [
     "client_app", "server_app", "security", "guard", "robust_agg",
     "compress", "secagg", "edge_numpy", "edge_int8", "edge_int8_c",
     "secure_record", "security_events", "mec",
+    "fast_kernel", "fast_engine",
 ]
 
 [tool.flwr.app]

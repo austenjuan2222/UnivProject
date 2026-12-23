@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import warnings
+from functools import lru_cache
 
 import numpy as np
 
@@ -33,6 +34,10 @@ DP_STATE_KEY = "dp-history"
 SECAGG_STATE_KEY = "secagg-state"
 
 app = ClientApp()
+
+# 快速引擎（fast_engine.py）先把整批 VD 的訓練／評估一起算好放這裡，鍵是 (階段, VD, 輪次)；
+# 用 flwr run 跑時永遠是空的，走下面原本的 PyTorch／Opacus。簽章、攻擊、量化、安全聚合兩種引擎共用同一份程式。
+PRECOMPUTED: dict = {}
 
 
 def _cfg(context: Context) -> dict:
@@ -84,13 +89,17 @@ def _cfg(context: Context) -> dict:
     }
 
 
+@lru_cache(maxsize=16)
+def _param_shapes(lookback: int, hidden: int, n_extra: int) -> dict:
+    return {k: tuple(v.shape) for k, v in TrafficModel(lookback, hidden, n_extra=n_extra).state_dict().items()}
+
+
 def _check_global_signature(cfg: dict, msg: Message, rnd: int, run: int) -> None:
     """VD 只接受伺服器簽過名的全域模型（避免被騙去載入假的模型更新）。
     先比對名稱、形狀、float32（只看標頭，不讀資料）：超大或多出來的陣列不必先雜湊完才拒絕；
     簽章把浮點數轉成 float32 才雜湊，所以型別要在這裡擋。"""
-    n_extra = n_calendar(cfg["calendar"]) + int(cfg["lag_day"])
-    want = {k: (tuple(v.shape), "float32")
-            for k, v in TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"], n_extra).state_dict().items()}
+    want = {k: (shape, "float32") for k, shape in _param_shapes(
+        cfg["lookback"], cfg["hidden"], n_calendar(cfg["calendar"]) + int(cfg["lag_day"])).items()}
     rec = msg.content["arrays"]
     if {k: (tuple(a.shape), a.dtype) for k, a in rec.items()} != want or not all(
             npy_header(a.data) == (want[k][0], np.dtype("<f4")) for k, a in rec.items()):
@@ -177,6 +186,22 @@ def _numpy_dp_train(model, X, y, cfg: dict, prev, pid: int, rnd: int):
     return model, loss, hist, compute_epsilon(history_tuples(hist), cfg["delta"]), steps, q
 
 
+def _train_labels(cfg: dict, d: dict, pid: int, n: int) -> np.ndarray:
+    """本地訓練用的標籤；hidejam 攻擊者用竄改過的（針對性攻擊）。"""
+    if cfg["attack_type"] == "hidejam" and is_attacker(pid, n, cfg["attack_clients"], cfg["attack_ids"]):
+        return hide_congestion(d["y_train"], d["mean"], d["std"], shift_kmh=cfg["attack_shift_kmh"],
+                               free_shift_kmh=cfg["attack_free_shift_kmh"])
+    return d["y_train"]
+
+
+def _precomputed_dp(pre: dict, cfg: dict, prev) -> tuple:
+    """快速引擎算好的訓練要記的帳：回傳（新歷史, 累計 ε），算法和 _dp_train 相同。"""
+    from privacy import append_history, compute_epsilon, history_tuples
+
+    hist = append_history(prev, cfg["sigma"], pre["q"], pre["steps"])
+    return hist, compute_epsilon(history_tuples(hist), cfg["delta"])
+
+
 @app.train()
 def train_fn(msg: Message, context: Context) -> Message:
     cfg = _cfg(context)
@@ -187,25 +212,28 @@ def train_fn(msg: Message, context: Context) -> Message:
     if drops_out(cfg["seed"], pid, rnd, cfg["dropout_rate"]):
         raise RuntimeError(f"模擬 VD {pid} 在第 {rnd} 輪斷線")  # 伺服器會收到錯誤回覆並略過這個 VD
     _check_global_signature(cfg, msg, rnd, context.run_id)
-    set_seed(cfg["seed"] + 1000 * pid + rnd)
+    pre = PRECOMPUTED.get(("train", pid, rnd))
     t0 = time.perf_counter()
-
-    model = _model(cfg, msg)
-    optimizer = torch.optim.SGD(model.parameters(), lr=cfg["lr"])
-    y_train = d["y_train"]
-    if cfg["attack_type"] == "hidejam" and is_attacker(pid, int(context.node_config["num-partitions"]),
-                                                       cfg["attack_clients"], cfg["attack_ids"]):
-        y_train = hide_congestion(y_train, d["mean"], d["std"], shift_kmh=cfg["attack_shift_kmh"],
-                                  free_shift_kmh=cfg["attack_free_shift_kmh"])  # 針對性攻擊：用竄改過的標籤訓練
-    loader = make_loader(d["X_train"], y_train, cfg["batch_size"], shuffle=True,
-                         seed=cfg["seed"] + 1000 * pid + rnd)
+    if pre is None:
+        set_seed(cfg["seed"] + 1000 * pid + rnd)
+        model = _model(cfg, msg)
+        optimizer = torch.optim.SGD(model.parameters(), lr=cfg["lr"])
+        y_train = _train_labels(cfg, d, pid, int(context.node_config["num-partitions"]))
+        loader = make_loader(d["X_train"], y_train, cfg["batch_size"], shuffle=True,
+                             seed=cfg["seed"] + 1000 * pid + rnd)
     # 每個 client 都要有同一組 metric 鍵，Flower 才能彙整（diverged 只在發散時設成 1）
     # unit-weight：開 client-level DP 時伺服器改用等權平均（敏感度分析假設每台權重相同）
     metrics = {"num-examples": len(d["y_train"]), "unit-weight": 1, "round": rnd, "partition-id": pid, "diverged": 0}
     if cfg["attack_adaptive_tol"] > 0:
         metrics["attack-alpha"] = -1.0  # Flower 要求每個回覆的指標鍵相同；-1 表示不是攻擊者
 
-    if cfg["use_dp"] and cfg["edge_runtime"] == "numpy":
+    if pre is not None:
+        loss = pre["loss"]
+        if cfg["use_dp"]:
+            hist, eps = _precomputed_dp(pre, cfg, _dp_history(context))
+            context.state[DP_STATE_KEY] = MetricRecord(hist)
+            metrics.update({"epsilon": eps, "dp-steps": pre["steps"], "sample-rate": pre["q"]})
+    elif cfg["use_dp"] and cfg["edge_runtime"] == "numpy":
         model, loss, hist, eps, steps, sample_rate = _numpy_dp_train(model, d["X_train"], y_train, cfg,
                                                                       _dp_history(context), pid, rnd)
         context.state[DP_STATE_KEY] = MetricRecord(hist)
@@ -223,7 +251,7 @@ def train_fn(msg: Message, context: Context) -> Message:
         loss, steps = train(model, loader, optimizer, cfg["epochs"], loss=cfg["loss"],
                             grad_clip=cfg["nodp_grad_clip"])
 
-    if not all_finite(model):
+    if not (all_finite(model) if pre is None else np.isfinite(pre["params"]).all()):
         # 本地訓練發散（例如沒有逐樣本裁剪時，標準差很小的 VD 遇到壅塞，標準化後輸入達 −20 以上，
         # 梯度爆掉）：回傳收到的全域模型（更新量 = 0），避免一個 client 的 NaN 汙染整個聯邦。
         # 判斷只看訓練結果本身（DP 時屬於後處理），不額外使用資料。
@@ -232,10 +260,12 @@ def train_fn(msg: Message, context: Context) -> Message:
     metrics["train-loss"] = float(loss)
     # 個人化參考：本輪剛在本地訓練完、尚未聚合的模型在本地測試集的 MAE。
     # 這個模型本來就是 DP 訓練的輸出，不會多花隱私預算；它只留在本地，不影響聚合。
-    r = evaluate(unwrap(model), d["X_test"], d["y_test"], d["mean"], d["std"])
+    r = (pre["eval"] if pre is not None and not metrics["diverged"]
+         else evaluate(unwrap(model), d["X_test"], d["y_test"], d["mean"], d["std"]))
     metrics["local-mae-kmh"] = r["mae_kmh"]
     metrics["num-test"] = len(d["y_test"])
-    arrays = ArrayRecord(unwrap(model).state_dict())
+    arrays = (pre["arrays"] if pre is not None and not metrics["diverged"]
+              else ArrayRecord(unwrap(model).state_dict()))
     n = int(context.node_config["num-partitions"])
     if is_attacker(pid, n, cfg["attack_clients"], cfg["attack_ids"]):
         # 被入侵的 VD：送出惡意更新（它仍有合法金鑰，所以下面照樣簽章；MAC 擋不住這種攻擊）
@@ -291,7 +321,8 @@ def train_fn(msg: Message, context: Context) -> Message:
                                else int(sum(a.numpy().nbytes for a in arrays.values())))
     # 原始資料量以「訓練期每 5 分鐘一筆車速」計（float32）；不含輸入視窗的重複
     metrics["raw-bytes"] = int(len(d["y_train"]) * 4)
-    metrics["train-seconds"] = time.perf_counter() - t0
+    if pre is None:  # 快速引擎把很多台一起算，量不到「一台 VD 訓練要多久」，不填（紀錄留空）
+        metrics["train-seconds"] = time.perf_counter() - t0
     content = RecordDict({"arrays": arrays, "metrics": MetricRecord(metrics)})
     if cfg["secure_agg"] and cfg["secagg_shamir"]:
         # 不在 HMAC 範圍內：每份都有 AEAD（綁擁有者、持有者、輪次），伺服器和中間人改不了也讀不到
@@ -519,8 +550,12 @@ def evaluate_fn(msg: Message, context: Context) -> Message:
     pid, d = _client_data(context, cfg)
     rnd = int(msg.content["config"]["server-round"])
     _check_global_signature(cfg, msg, rnd, context.run_id)
-    model = _model(cfg, msg)
-    r = evaluate(model, d["X_test"], d["y_test"], d["mean"], d["std"])
+    pre = PRECOMPUTED.get(("evaluate", pid, rnd))
+    if pre is None:
+        model = _model(cfg, msg)
+        r = evaluate(model, d["X_test"], d["y_test"], d["mean"], d["std"])
+    else:
+        r = pre["eval"]
     metrics = {
         "num-examples": len(d["y_test"]),
         "unit-weight": 1,
@@ -535,11 +570,21 @@ def evaluate_fn(msg: Message, context: Context) -> Message:
         "jam-bias-kmh": r["jam_bias_kmh"],
     }
     if cfg["ft_epochs"] > 0 and rnd == cfg["rounds"]:
-        metrics.update(_finetune(model, d, cfg, context, pid))
+        ft = PRECOMPUTED.get(("finetune", pid, rnd))
+        metrics.update(_finetune(model, d, cfg, context, pid) if ft is None
+                       else _finetune_precomputed(ft, r, cfg, context))
     content = RecordDict({"metrics": MetricRecord(metrics)})
     if cfg["verify_updates"]:
         attach_update_tag(content, _vd_key(cfg, pid), rnd, pid, context.run_id)  # 評估指標也簽，中間人改誤差會被發現
     return Message(content=content, reply_to=msg)
+
+
+def _finetune_precomputed(ft: dict, before: dict, cfg: dict, context: Context) -> dict:
+    """快速引擎算好的微調，規則同 _finetune；before 是全域模型（微調前）的評估。"""
+    out = {"ft-epsilon": _precomputed_dp(ft, cfg, _dp_history(context))[1]} if cfg["use_dp"] else {}
+    out["ft-diverged"] = int(not np.isfinite(ft["params"]).all())
+    out["ft-mae-kmh"] = (before if out["ft-diverged"] else ft["eval"])["mae_kmh"]
+    return out
 
 
 def _finetune(model, d, cfg: dict, context: Context, pid: int) -> dict:

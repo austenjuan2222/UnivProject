@@ -67,6 +67,10 @@ SIGMAS="0.8 1.1 1.5" SEEDS="1 2 3" bash scripts/run_experiments.sh   # 每個設
 python scripts/run_experiments.py --sigmas 0.8 1.1 1.5 --seeds 1 2 3
 ```
 
+**快速引擎**：`pip install -e ".[fast]"`（numba，約 190 MB，免費）之後，`run_experiments.py` 會自動改用
+`fast_engine.py`：不開 Ray，在同一個行程裡一次訓練所有 VD；亂數順序、DP-SGD、簽章與聚合都和原本相同，
+結果只差浮點捨入。要用原本的 Flower＋Ray 就加 `--engine flower`。實測速度與限制見 `docs/fast_engine.md`。
+
 腳本會：
 1. 依 `manifest.json` 的 VD 數，在專案內 `.flwr_home/config.toml` 寫入 `num-supernodes`
    （Flower 1.26 起 client 數只能寫在 Flower 設定檔，`--federation-config` 會被忽略；

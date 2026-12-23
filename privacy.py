@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Iterable, Optional
 
 import numpy as np
@@ -16,6 +17,14 @@ from opacus.accountants.analysis import rdp as rdp_analysis
 
 # 與 opacus.accountants.RDPAccountant.DEFAULT_ALPHAS 相同
 ORDERS = [1 + x / 10.0 for x in range(1, 100)] + list(range(12, 64))
+
+
+@lru_cache(maxsize=None)
+def _rdp_per_step(q: float, sigma: float) -> np.ndarray:
+    """一步的 RDP；多步就是乘上步數（compute_rdp 自己也是這樣算），所以每組 (q, σ) 只要算一次。"""
+    rdp = np.asarray(rdp_analysis.compute_rdp(q=q, noise_multiplier=sigma, steps=1, orders=ORDERS))
+    rdp.setflags(write=False)
+    return rdp
 
 
 def compute_epsilon(history: Iterable[tuple[float, float, int]], delta: float) -> float:
@@ -26,10 +35,7 @@ def compute_epsilon(history: Iterable[tuple[float, float, int]], delta: float) -
         if steps <= 0:
             continue
         any_steps = True
-        total = total + np.asarray(
-            rdp_analysis.compute_rdp(q=float(q), noise_multiplier=float(sigma),
-                                     steps=int(steps), orders=ORDERS)
-        )
+        total = total + _rdp_per_step(float(q), float(sigma)) * int(steps)
     if not any_steps:
         return 0.0
     eps, _ = rdp_analysis.get_privacy_spent(orders=ORDERS, rdp=total, delta=delta)
