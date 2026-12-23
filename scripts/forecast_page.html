@@ -144,8 +144,9 @@ const hhmm = ms => new Date(ms).toLocaleTimeString("zh-TW", {hour: "2-digit", mi
 function rel(at) { // 目標 5 分鐘時段相對於「真正的現在」
   const start = tw(at), now = Date.now();
   if (now >= start && now < start + 300000) return "現在這段";
-  const m = Math.round((start - now) / 60000);
-  return m > 0 ? `${m} 分後` : `${-m} 分前`;
+  // 未來的時段無條件進位、過去的以時段開始算，避免四捨五入出現「0 分前／0 分後」
+  if (start > now) return `${Math.max(1, Math.ceil((start - now) / 60000))} 分後`;
+  return `${Math.max(1, Math.round((now - start) / 60000))} 分前`;
 }
 function fcCell(p, base) {
   const d = el("div", "fc " + (p ? cls(p.kmh) : "na"));

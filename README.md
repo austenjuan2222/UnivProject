@@ -193,7 +193,7 @@ q 取自 Opacus `DPDataLoader.sample_rate`（Poisson 取樣的真實機率 = 1/�
 ## 6. 測試
 
 ```bash
-python -m pytest                 # 或 python -m unittest discover -s tests -t .
+python -m pytest                 # 要先 pip install pytest hypothesis；屬性測試是 tests/test_props_*.py，對照表見 docs/bug_property_tests.md
 bash scripts/smoke_test.sh       # 不需網路：用合成資料跑完整流程（DP 與無 DP 各 2 輪）並檢查輸出
 ```
 

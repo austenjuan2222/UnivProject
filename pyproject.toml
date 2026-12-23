@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "hypothesis"]  # hypothesis：tests/test_props_*.py 的屬性測試
 
 [tool.setuptools]
 py-modules = [
