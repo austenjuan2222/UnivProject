@@ -54,10 +54,10 @@ def _in_training(roots: list[Path]) -> dict[tuple[int, int], float]:
 
 def evaluate_holdout(src: Path, hold_root: Path) -> list[dict]:
     import torch
-    sys.path.insert(0, str(Path(__file__).parents[1]))
-    from data import load_client_arrays, n_calendar
+
+    from data import load_client_arrays, load_manifest, n_calendar
     from task import TrafficModel, evaluate
-    n = len(json.loads((src / "manifest.json").read_text(encoding="utf-8"))["clients"])
+    n = len(load_manifest(src)["clients"])
     rows = []
     for f in range(FOLDS):
         for seed, d in _runs(hold_root / f"f{f}").items():
@@ -76,35 +76,36 @@ def evaluate_holdout(src: Path, hold_root: Path) -> list[dict]:
 def main(argv: list[str]) -> None:
     if argv[0] == "make":
         return make(Path(argv[1]))
+    from evalkit import write_rows
     from seed_stats import paired_summary
     src, hold_root, base_roots = Path(argv[1]), Path(argv[2]), [Path(a) for a in argv[3:]]
     rows, base = evaluate_holdout(src, hold_root), _in_training(base_roots)
     for r in rows:
         r["in_training_mae_kmh"] = base.get((r["seed"], r["partition"]), float("nan"))
     out = hold_root / "holdout_vd.csv"
-    with out.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
+    write_rows(out, rows)
     rows = [r for r in rows if r["in_training_mae_kmh"] == r["in_training_mae_kmh"]]
     seeds = sorted({r["seed"] for r in rows})
-    mean = lambda xs: sum(xs) / len(xs)  # noqa: E731
-    by_seed = [(s, mean([r["in_training_mae_kmh"] for r in rows if r["seed"] == s]),
-                mean([r["held_out_mae_kmh"] for r in rows if r["seed"] == s])) for s in seeds]
+
+    def mean(col, **where):
+        xs = [r[col] for r in rows if all(r[k] == v for k, v in where.items())]
+        return sum(xs) / len(xs)
+
+    def by(key, values):   # [(單位, 有參加, 沒參加)]，另一個維度先平均
+        return [(v, mean("in_training_mae_kmh", **{key: v}), mean("held_out_mae_kmh", **{key: v})) for v in values]
+
     vds = sorted({r["partition"] for r in rows})
-    by_vd = [(p, mean([r["in_training_mae_kmh"] for r in rows if r["partition"] == p]),
-              mean([r["held_out_mae_kmh"] for r in rows if r["partition"] == p])) for p in vds]
-    naive = mean([r["naive_mae_kmh"] for r in rows])
-    print(f"{len(vds)} 台 VD × {len(seeds)} seed；有參加訓練 {mean([b for _, b, _ in by_seed]):.3f}、"
-          f"沒參加 {mean([h for _, _, h in by_seed]):.3f}、naive {naive:.3f}（{out}）")
+    by_seed, by_vd = by("seed", seeds), by("partition", vds)
+    _, inside, outside = zip(*by_seed)
+    print(f"{len(vds)} 台 VD × {len(seeds)} seed；有參加訓練 {sum(inside) / len(seeds):.3f}、"
+          f"沒參加 {sum(outside) / len(seeds):.3f}、naive {mean('naive_mae_kmh'):.3f}（{out}）")
     for name, pairs in (("以 seed 為單位（各 seed 先平均 32 台）", by_seed), ("以 VD 為單位（各台先平均 seed）", by_vd)):
         s = paired_summary(pairs)
         print(f"{name}：沒參加 − 有參加 = {s['mean_diff']:+.4f} [{s['ci_low']:+.4f}, {s['ci_high']:+.4f}]，p = {s['p_t']:.3g}，n = {len(pairs)}")
-    worse = sum(h > b for _, b, h in by_vd)
-    print(f"沒參加比有參加差的 VD：{worse}／{len(by_vd)}；沒參加仍贏 naive 的 VD："
-          f"{sum(mean([r['held_out_mae_kmh'] for r in rows if r['partition'] == p]) < mean([r['naive_mae_kmh'] for r in rows if r['partition'] == p]) for p in vds)}／{len(vds)}")
+    print(f"沒參加比有參加差的 VD：{sum(h > b for _, b, h in by_vd)}／{len(by_vd)}；沒參加仍贏 naive 的 VD："
+          f"{sum(h < mean('naive_mae_kmh', partition=p) for p, _, h in by_vd)}／{len(vds)}")
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).parent))
+    sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parents[1])]
     main(sys.argv[1:])

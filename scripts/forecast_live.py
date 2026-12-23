@@ -22,12 +22,11 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
-from data import calendar_features, n_calendar, read_vd_csv  # noqa: E402
-from vd_preprocess import aggregate_5min, fill_short_gaps  # noqa: E402
-
-LOOKBACK_MIN = 70  # 12 個 5 分鐘＋目前還沒滿的那一桶＋幾分鐘緩衝
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
+sys.path.append(str(ROOT / "web-vercel" / "api" / "_lib"))
+import forecast_core as core  # noqa: E402  和雲端版共用彙整、截止時間與遞迴預測
+from data import load_manifest, n_calendar, read_vd_csv  # noqa: E402
+from forecast_core import LOOKBACK_MIN, STALE_MIN, data_cutoff, five_minute_series, taipei_now  # noqa: E402
 
 
 def load_model(run_dir: Path):
@@ -47,9 +46,8 @@ def load_model(run_dir: Path):
 
 def vd_stats(data_dir: Path, train_frac: float) -> dict[str, tuple[float, float]]:
     """每台 VD 的標準化參數（只用前 train_frac 的資料，和 data.split_series 相同）。"""
-    man = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
     out = {}
-    for c in man["clients"]:
+    for c in load_manifest(data_dir)["clients"]:
         s = read_vd_csv(data_dir / c["file"])["speed"].to_numpy(float)
         tr = s[: int(len(s) * train_frac)]
         std = float(np.nanstd(tr))
@@ -57,52 +55,14 @@ def vd_stats(data_dir: Path, train_frac: float) -> dict[str, tuple[float, float]
     return out
 
 
-STALE_MIN = 20  # 資料比預測時間點舊超過這麼多分鐘就不預測（來源平常晚 4～7 分鐘）
-
-
-def data_cutoff(rows: list[dict], end: pd.Timestamp) -> pd.Timestamp:
-    """完整 5 分鐘桶的結束點：不超過 end，也不超過來源最後一分鐘（來源晚上傳時，最後一桶還沒收齊）。"""
-    if not rows:
-        return end.floor("5min")
-    last = pd.to_datetime(max(r["time"] for r in rows), utc=True, format="ISO8601").tz_convert("Asia/Taipei").tz_localize(None)
-    return min(end.floor("5min"), (last + pd.Timedelta(minutes=1)).floor("5min"))
-
-
-def five_minute_series(rows: list[dict], end: pd.Timestamp, max_gap: int = 3) -> dict[str, pd.Series]:
-    """每分鐘列 → 每台 VD 到 data_cutoff 為止的完整 5 分鐘車速；沒收齊的最後一桶不用。
-    所有 VD 對齊到同一條時間軸，某台尾端沒資料就是 NaN（之後拒絕預測），不會拿舊資料當最新。"""
-    if not rows:
-        return {}
-    cut = data_cutoff(rows, end)
-    df = pd.DataFrame(rows)
-    out = {}
-    for vdid, g in df.groupby("vdid"):
-        s = aggregate_5min(g)["speed"]
-        s = s[s.index < cut]
-        if s.empty:
-            continue
-        s = s.reindex(pd.date_range(s.index.min(), cut - pd.Timedelta(minutes=5), freq="5min"))
-        out[vdid] = fill_short_gaps(s, max_gap)
-    return out
-
-
 def forecast(model, cfg: dict, series: pd.Series, mean: float, std: float, steps: int = 3) -> list[tuple]:
     """回傳 [(目標時間, 預測車速 km/h)]；最後 12 筆有缺值時回傳空清單（不硬猜）。"""
     import torch
-    lb = cfg["lookback"]
-    if len(series) < lb or series.iloc[-lb:].isna().any():
-        return []
-    z = list((series.iloc[-lb:].to_numpy(float) - mean) / std)
-    t, out = series.index[-1], []
-    for _ in range(steps):
-        t = t + pd.Timedelta(minutes=5)
-        cal = calendar_features([t], cfg["calendar"])[0] if cfg["calendar"] else np.zeros(0)
-        x = torch.tensor(np.concatenate([cal, z[-lb:]])[None, :], dtype=torch.float32)
-        with torch.no_grad():
-            p = float(model(x)[0])
-        z.append(p)
-        out.append((t, p * std + mean))
-    return out
+
+    @torch.no_grad()
+    def predict(x: np.ndarray) -> float:
+        return float(model(torch.tensor(x[None], dtype=torch.float32))[0])
+    return core.forecast(predict, cfg, series, mean, std, steps)
 
 
 def fetch_minutes(end: dt.datetime, keep, minutes: int = LOOKBACK_MIN, fetch=None, after: int = 0,
@@ -116,10 +76,6 @@ def fetch_minutes(end: dt.datetime, keep, minutes: int = LOOKBACK_MIN, fetch=Non
     with ThreadPoolExecutor(workers) as ex:
         return [r for rows, _err in ex.map(lambda u: _fetch_parse(u, fetch, keep, retries=2, backoff=1.0), urls)
                 for r in rows]
-
-
-def taipei_now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(tzinfo=None, second=0, microsecond=0)
 
 
 def predict_all(model, cfg: dict, stats: dict, vds: list[str], end: dt.datetime, fetch=None) -> dict:

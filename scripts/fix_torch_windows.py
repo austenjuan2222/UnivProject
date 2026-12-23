@@ -77,29 +77,19 @@ def main() -> int:
     lib = torch_lib_dir()
     diagnose(lib)
 
-    print("== 修復 1：msvc-runtime → 複製 DLL 到 torch\\lib ==")
-    pip("msvc-runtime")
-    if lib is not None:
-        for d in runtime_dlls(Path(sys.prefix), exclude=lib):
+    for i, (title, package) in enumerate((("msvc-runtime → 複製 DLL 到 torch\\lib", "msvc-runtime"),
+                                          ("改裝 torch 2.6.0", "torch==2.6.0")), 1):
+        print(f"== 修復 {i}：{title} ==")
+        pip(package)
+        lib = torch_lib_dir()
+        for d in runtime_dlls(Path(sys.prefix), exclude=lib) if lib is not None else ():
             shutil.copy2(d, lib / d.name)
             print("  複製", d.name)
-    ok, msg = torch_ok()
-    if ok:
-        print(f"torch OK {msg}（修復 1 生效）")
-        return 0
-    print(f"仍失敗：{msg}")
-
-    print("== 修復 2：改裝 torch 2.6.0 ==")
-    pip("torch==2.6.0")
-    lib = torch_lib_dir()
-    if lib is not None:
-        for d in runtime_dlls(Path(sys.prefix), exclude=lib):
-            shutil.copy2(d, lib / d.name)
-    ok, msg = torch_ok()
-    if ok:
-        print(f"torch OK {msg}（修復 2 生效）")
-        return 0
-    print(f"仍失敗：{msg}")
+        ok, msg = torch_ok()
+        if ok:
+            print(f"torch OK {msg}（修復 {i} 生效）")
+            return 0
+        print(f"仍失敗：{msg}")
     diagnose(lib)
     print("請安裝 Microsoft Visual C++ Redistributable：https://aka.ms/vs/17/release/vc_redist.x64.exe")
     return 1

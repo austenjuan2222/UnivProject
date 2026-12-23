@@ -37,16 +37,12 @@ def main() -> int:
     for path in a.models:
         p = {k: v.numpy().astype(np.float32) for k, v in torch.load(path, map_location="cpu", weights_only=True).items()}
         q = quantize(p, calib)
-        ef, ei, jf, ji = [], [], [], []
-        for d in data:
-            yt = d["y_test"] * d["std"] + d["mean"]
-            f = predict(p, d["X_test"]) * d["std"] + d["mean"]
-            i = predict_int8(q, d["X_test"]) * d["std"] + d["mean"]
-            jam = yt < 60
-            ef.append(np.abs(f - yt)), ei.append(np.abs(i - yt)), jf.append(np.abs(f - yt)[jam]), ji.append(np.abs(i - yt)[jam])
-        mf, mi = np.concatenate(ef).mean(), np.concatenate(ei).mean()
+        yt, f, i = (np.concatenate([z * d["std"] + d["mean"] for d, z in zip(data, zs)]) for zs in (
+            [d["y_test"] for d in data], [predict(p, d["X_test"]) for d in data], [predict_int8(q, d["X_test"]) for d in data]))
+        ef, ei, jam = np.abs(f - yt), np.abs(i - yt), yt < 60
+        mf, mi = ef.mean(), ei.mean()
         fp = footprint(q)
-        print(f"| {Path(path).parent.name} | {mf:.4f} | {mi:.4f} | {mi - mf:+.4f} | {np.concatenate(jf).mean():.3f}／{np.concatenate(ji).mean():.3f} "
+        print(f"| {Path(path).parent.name} | {mf:.4f} | {mi:.4f} | {mi - mf:+.4f} | {ef[jam].mean():.3f}／{ei[jam].mean():.3f} "
               f"| {fp['weights'] + fp['requant']} B（float32 {4 * sum(v.size for v in p.values())} B） | {fp['ram']} B |")
     return 0
 

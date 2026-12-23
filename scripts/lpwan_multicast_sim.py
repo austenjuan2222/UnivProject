@@ -20,6 +20,7 @@ import argparse
 import csv
 import functools
 import heapq
+import itertools
 import json
 import math
 import re
@@ -205,7 +206,7 @@ def upload(nbytes: int, sf: int, cap: int, duty: float, n_vd: int = 32, loss: fl
     ev = []
     for v in range(n_vd):
         heapq.heappush(ev, (rng.random() * toa(0) / duty if n_vd > 1 else 0.0, 0, v, None))
-    lost_collision = lost_gw = heard = 0
+    lost_collision = lost_gw = 0
     while ev:
         t, kind, v, pkt = heapq.heappop(ev)
         if t > max_s:
@@ -226,7 +227,6 @@ def upload(nbytes: int, sf: int, cap: int, duty: float, n_vd: int = 32, loss: fl
         ok = not deaf and not coll and not channel_loss(v)
         lost_gw += deaf
         lost_collision += coll and not deaf
-        heard += ok
         acked = False
         if ok:
             if mode == "fec":
@@ -348,7 +348,7 @@ def split_round_s(groups: list, rg: str, seed: int) -> float | None:
 
 def _job(a):
     fn, args, kw = a
-    return {"down": multicast, "up": upload}[fn](*args, **kw)
+    return fn(*args, **kw)
 
 
 def summarize(vals: list) -> dict:
@@ -365,54 +365,46 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "results/lora_sim")
     a = ap.parse_args(argv)
     rows, jobs = [], []
+    up_seeds = max(3, a.seeds // 4)  # 上傳逐包確認的事件數多很多
 
-    def add(table, name, fn, args, kw, formula, key, seeds):
+    def add(table, name, seeds, key, formula, fn, args, kw):
         rows.append({"table": table, "case": name, "formula_s": formula, "key": key})
         jobs.append([(fn, args, dict(kw, seed=s)) for s in range(seeds)])
 
-    down_seeds, up_seeds = a.seeds, max(3, a.seeds // 4)  # 上傳逐包確認的事件數多很多
+    def add_down(table, name, rg, kw, nbytes=DOWN["4 位元"], loss=0.1, seeds=a.seeds, key="confirmed_s"):
+        g = REGIMES[rg]
+        args = (nbytes, g["sf"], g["cap"], g["down"], loss)
+        add(table, name, seeds, key, formula_down_s(*args), multicast, args, dict(kw, channels=g["channels"]))
+
+    def add_up(table, name, rg, kw, nbytes=UP["4 位元"], seeds=up_seeds, mode="fec"):
+        g = REGIMES[rg]
+        args = (nbytes, g["sf"], g["cap"], g["up"])
+        add(table, name, seeds, "done_s", formula_up_s(*args), upload, args, dict(kw, mode=mode, channels=g["channels"], **g["ack"]))
+
     for rg in ("EU868 SF12", "台灣 SF9（單頻 10%）"):  # A：下發，逐項加上現實條件
-        g = REGIMES[rg]
-        f = formula_down_s(873, g["sf"], g["cap"], g["down"], 0.1)
         for name, kw in LADDER:
-            add("A 下發逐項", f"{rg}｜{name}", "down", (873, g["sf"], g["cap"], g["down"], 0.1), dict(kw, channels=g["channels"]),
-                f, "confirmed_s" if kw.get("report") else "decoded_s", down_seeds)
+            add_down("A 下發逐項", f"{rg}｜{name}", rg, kw, key="confirmed_s" if kw.get("report") else "decoded_s")
     for bits, nb in DOWN.items():  # B：下發，各規則 × SF × 遺失率，全部條件
-        for rg, g in REGIMES.items():
+        for rg in REGIMES:
             for loss in ((0.05, 0.1, 0.2) if bits == "4 位元" else (0.1,)):
-                add("B 下發全部條件", f"{bits}｜{rg}｜遺失 {loss:.0%}", "down", (nb, g["sf"], g["cap"], g["down"], loss),
-                    dict(ALL, common=loss / 2, channels=g["channels"]),
-                    formula_down_s(nb, g["sf"], g["cap"], g["down"], loss), "confirmed_s",
-                    down_seeds if bits == "4 位元" else up_seeds)
+                add_down("B 下發全部條件", f"{bits}｜{rg}｜遺失 {loss:.0%}", rg, dict(ALL, common=loss / 2), nb, loss,
+                         a.seeds if bits == "4 位元" else up_seeds)
     for rg in ("EU868 SF7", "EU868 SF12", "台灣 SF9（單頻 10%）"):  # C：上傳，逐項
-        g = REGIMES[rg]
         for name, kw in UP_LADDER:
-            add("C 上傳逐項", f"{rg}｜{name}", "up", (841, g["sf"], g["cap"], g["up"]),
-                dict(kw, mode="fec", channels=g["channels"], **g["ack"]),
-                formula_up_s(841, g["sf"], g["cap"], g["up"]), "done_s", down_seeds)
+            add_up("C 上傳逐項", f"{rg}｜{name}", rg, kw, seeds=a.seeds)
     for bits, nb in UP.items():  # D：上傳，三種確認方式
-        for rg, g in REGIMES.items():
-            for mode in ("blind", "confirmed", "fec"):
-                if bits == "32 位元" and mode == "confirmed":
-                    continue
-                add("D 上傳全部條件", f"{bits}｜{rg}｜{mode}", "up", (nb, g["sf"], g["cap"], g["up"]),
-                    dict(UP_ALL, mode=mode, channels=g["channels"], **g["ack"]),
-                    formula_up_s(nb, g["sf"], g["cap"], g["up"]), "done_s", up_seeds)
+        for rg in REGIMES:
+            for mode in ("blind", "confirmed", "fec") if bits == "4 位元" else ("blind", "fec"):
+                add_up("D 上傳全部條件", f"{bits}｜{rg}｜{mode}", rg, UP_ALL, nb, mode=mode)
     for rg, g in REGIMES.items():  # E：換成理想的備用包編碼，其餘條件和 B／D 的 4 位元 10% 相同
-        if g["down"] == 0.01:
-            continue
-        add("E 理想備用包", f"下發｜{rg}", "down", (873, g["sf"], g["cap"], g["down"], 0.1),
-            dict(ALL, channels=g["channels"], code="ideal"), formula_down_s(873, g["sf"], g["cap"], g["down"], 0.1), "confirmed_s", down_seeds)
-        add("E 理想備用包", f"上傳｜{rg}", "up", (841, g["sf"], g["cap"], g["up"]),
-            dict(UP_ALL, mode="fec", channels=g["channels"], code="ideal", **g["ack"]),
-            formula_up_s(841, g["sf"], g["cap"], g["up"]), "done_s", up_seeds)
+        if g["down"] != 0.01:
+            add_down("E 理想備用包", f"下發｜{rg}", rg, dict(ALL, code="ideal"))
+            add_up("E 理想備用包", f"上傳｜{rg}", rg, dict(UP_ALL, code="ideal"))
     with ProcessPoolExecutor(a.workers) as ex:
         flat = list(ex.map(_job, [j for g in jobs for j in g], chunksize=8))
-    raw = []
-    pos = 0
+    raw, results = [], iter(flat)
     for r, job in zip(rows, jobs):
-        g = flat[pos:pos + len(job)]
-        pos += len(job)
+        g = list(itertools.islice(results, len(job)))
         r["seeds"] = len(job)
         raw += [{"case": r["case"], "table": r["table"], "seed": s, **x} for s, x in enumerate(g)]
         r.update(summarize([x[r["key"]] for x in g]))
