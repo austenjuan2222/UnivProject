@@ -25,10 +25,26 @@ from pathlib import Path
 
 import numpy as np
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-_RAW = serialization.Encoding.Raw
+
+def key_hex(key) -> str:
+    """X25519／Ed25519 金鑰（公鑰或私鑰）的 32 位元組原始格式，十六進位。"""
+    raw = key.private_bytes_raw if hasattr(key, "private_bytes_raw") else key.public_bytes_raw
+    return raw().hex()
+
+
+def read_hex(path: Path) -> bytes:
+    return bytes.fromhex(path.read_text(encoding="utf-8").strip())
+
+
+def _read_signing_key(path: Path) -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.from_private_bytes(read_hex(path))
+
+
+def read_json(path: Path, default):
+    """檔案不存在時回傳 default；存在但讀不懂就報錯（fail closed）。"""
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
 def _write_secret(path: Path, data: str) -> None:
@@ -57,27 +73,21 @@ def provision_keys(key_dir, num_clients: int) -> None:
     os.chmod(server, 0o700)
     priv_path = server / "ed25519.key"
     if not priv_path.exists():
-        _write_secret(priv_path, Ed25519PrivateKey.generate().private_bytes(
-            _RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()).hex())
-    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_path.read_text().strip()))
+        _write_secret(priv_path, key_hex(Ed25519PrivateKey.generate()))
+    priv = _read_signing_key(priv_path)
     if not (key_dir / "server.pub").exists():  # VD 安裝時釘住的公鑰；輪替後靠 server_chain.json 跟上，不在這裡改寫
-        (key_dir / "server.pub").write_text(priv.public_key().public_bytes(
-            _RAW, serialization.PublicFormat.Raw).hex(), encoding="utf-8")
+        (key_dir / "server.pub").write_text(key_hex(priv.public_key()), encoding="utf-8")
     # 不可否認性用：每個 VD 一把 Ed25519 簽章私鑰，公鑰表 vd_sign_pub.json 公開
     pub_table_path = key_dir / "vd_sign_pub.json"
-    sign_pubs = json.loads(pub_table_path.read_text(encoding="utf-8")) if pub_table_path.exists() else {}
+    sign_pubs = read_json(pub_table_path, {})
     for pid in range(num_clients):
         p = key_dir / f"vd-{pid}.ed25519"
         if not p.exists():
-            _write_secret(p, Ed25519PrivateKey.generate().private_bytes(
-                _RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()).hex())
-        k = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(p.read_text().strip()))
-        sign_pubs[str(pid)] = k.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw).hex()
+            _write_secret(p, key_hex(Ed25519PrivateKey.generate()))
+        sign_pubs[str(pid)] = key_hex(_read_signing_key(p).public_key())
     pub_table_path.write_text(json.dumps(sign_pubs), encoding="utf-8")
-    table_path = server / "vd_keys.json"
-    table = json.loads(table_path.read_text(encoding="utf-8")) if table_path.exists() else {}
-    issued_path = server / "key_issued.json"
-    issued = json.loads(issued_path.read_text(encoding="utf-8")) if issued_path.exists() else {}
+    table_path, issued_path = server / "vd_keys.json", server / "key_issued.json"
+    table, issued = read_json(table_path, {}), read_json(issued_path, {})
     now = time.time()
     for pid in range(num_clients):
         if str(pid) not in table:
@@ -92,52 +102,35 @@ def provision_keys(key_dir, num_clients: int) -> None:
     _write_atomic(issued_path, json.dumps(issued))
 
 
+def _issue_times(key_dir) -> dict[str, float]:
+    """金鑰簽發時間表；不是有限數字的紀錄不列（查不到就當過期，fail closed）。"""
+    out = {}
+    for pid, t in read_json(Path(key_dir) / "server" / "key_issued.json", {}).items():
+        try:
+            if not isinstance(t, bool) and isinstance(t, (int, float)) and math.isfinite(float(t)):
+                out[pid] = float(t)
+        except OverflowError:  # 大到轉不成 float 的整數
+            pass
+    return out
+
+
 def _fresh(key_dir, max_age_days: float, now) -> callable:
     """金鑰有效期限（像 TLS 憑證的到期日）：回傳判斷某台 VD 金鑰還有效的函式；max_age_days=0 不檢查。
     沒有紀錄、不是數字、或簽發時間在未來超過一天的，一律當過期（fail closed）。"""
     if not max_age_days:
         return lambda pid: True
-    p = Path(key_dir) / "server" / "key_issued.json"
-    issued = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    now = time.time() if now is None else now
-
-    def ok(pid) -> bool:
-        t = issued.get(str(pid))
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            return False
-        try:
-            t = float(t)
-        except OverflowError:
-            return False
-        if not math.isfinite(t):
-            return False
-        return now - max_age_days * 86400 <= t <= now + 86400
-    return ok
+    issued, now = _issue_times(key_dir), time.time() if now is None else now
+    return lambda pid: str(pid) in issued and now - max_age_days * 86400 <= issued[str(pid)] <= now + 86400
 
 
 def key_expiry(key_dir, max_age_days: float) -> dict:
     """給伺服器每輪檢查用：{VD 編號: 到期時間}。已經過期的也列（第一輪就移除），不然啟動瞬間剛好跨過期限的會載入了卻永遠不過期；
     紀錄壞掉的不列（載入時已經被 _fresh 擋掉，不在驗證表裡）。"""
-    if not max_age_days:
-        return {}
-    p = Path(key_dir) / "server" / "key_issued.json"
-    issued = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    out = {}
-    for k, t in issued.items():
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            continue
-        try:
-            t = float(t)
-        except OverflowError:
-            continue
-        if math.isfinite(t):
-            out[int(k)] = t + max_age_days * 86400
-    return out
+    return {int(k): t + max_age_days * 86400 for k, t in _issue_times(key_dir).items()} if max_age_days else {}
 
 
 def _revoked(key_dir) -> set[int]:
-    p = Path(key_dir) / "server" / "revoked.json"
-    return {int(x) for x in json.loads(p.read_text(encoding="utf-8"))} if p.exists() else set()  # 讀不到就報錯（fail closed）
+    return {int(x) for x in read_json(Path(key_dir) / "server" / "revoked.json", [])}  # 讀不懂就報錯（fail closed）
 
 
 def revoke_vd(key_dir, pid: int) -> None:
@@ -149,7 +142,7 @@ def revoke_vd(key_dir, pid: int) -> None:
     for table_path, secret in ((key_dir / "server" / "vd_keys.json", True), (key_dir / "vd_sign_pub.json", False),
                                (key_dir / "server" / "key_issued.json", True)):
         if table_path.exists():
-            table = json.loads(table_path.read_text(encoding="utf-8"))
+            table = read_json(table_path, {})
             table.pop(str(pid), None)
             (_write_secret(table_path, json.dumps(table)) if secret
              else table_path.write_text(json.dumps(table), encoding="utf-8"))
@@ -170,7 +163,7 @@ def rotate_vd(key_dir, pid: int, now=None) -> None:
     if pid < 0 or str(pid) not in table or str(pid) not in pubs:
         raise ValueError(f"VD {pid} 沒有配發過金鑰，不能輪替（避免打錯編號多出一個有效身分）")
     sign = Ed25519PrivateKey.generate()
-    pubs[str(pid)] = sign.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw).hex()
+    pubs[str(pid)] = key_hex(sign.public_key())
     _write_atomic(pubs_path, json.dumps(pubs), secret=False)
     # 安全聚合的 X25519 金鑰放在同一個資料夾，資料夾外洩時一起外洩，所以一併換新
     agree_path = key_dir / "x25519_pub.json"
@@ -178,28 +171,26 @@ def rotate_vd(key_dir, pid: int, now=None) -> None:
         from secagg import _new_x25519  # 延遲載入：secagg 也會用到這個模組
         agree = json.loads(agree_path.read_text(encoding="utf-8"))
         (key_dir / f"vd-{pid}.x25519").unlink(missing_ok=True)
-        x = _new_x25519(key_dir / f"vd-{pid}.x25519")
-        agree[str(pid)] = x.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw).hex()
+        agree[str(pid)] = key_hex(_new_x25519(key_dir / f"vd-{pid}.x25519").public_key())
         _write_atomic(agree_path, json.dumps(agree), secret=False)
     table[str(pid)] = secrets.token_hex(32)
     _write_atomic(table_path, json.dumps(table))
     issued_path = key_dir / "server" / "key_issued.json"
-    issued = json.loads(issued_path.read_text(encoding="utf-8")) if issued_path.exists() else {}
+    issued = read_json(issued_path, {})
     issued[str(pid)] = time.time() if now is None else now
     _write_atomic(issued_path, json.dumps(issued))
-    _write_secret(key_dir / f"vd-{pid}.ed25519",
-                  sign.private_bytes(_RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()).hex())
+    _write_secret(key_dir / f"vd-{pid}.ed25519", key_hex(sign))
     _write_secret(key_dir / f"vd-{pid}.key", table[str(pid)])
 
 
 def load_vd_key(key_dir, pid: int) -> bytes:
     """VD 端：只讀自己的金鑰。"""
-    return bytes.fromhex((Path(key_dir) / f"vd-{pid}.key").read_text().strip())
+    return read_hex(Path(key_dir) / f"vd-{pid}.key")
 
 
 def load_vd_signing_key(key_dir, pid: int) -> Ed25519PrivateKey:
     """VD 端：自己的 Ed25519 簽章私鑰（只有這台 VD 有）。"""
-    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex((Path(key_dir) / f"vd-{pid}.ed25519").read_text().strip()))
+    return _read_signing_key(Path(key_dir) / f"vd-{pid}.ed25519")
 
 
 def load_vd_verify_keys(key_dir, max_age_days: float = 0, now=None) -> dict:
@@ -222,20 +213,29 @@ def rotate_server(key_dir) -> None:
     priv_path = key_dir / "server" / "ed25519.key"
     next_path = priv_path.with_name("ed25519.key.next")
     chain_path = key_dir / "server_chain.json"
-    chain = json.loads(chain_path.read_text(encoding="utf-8")) if chain_path.exists() else []
+    chain = read_json(chain_path, [])
     if next_path.exists():
-        pending = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(next_path.read_text().strip()))
-        if chain and chain[-1].get("pub") == pending.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw).hex():
+        if chain and chain[-1].get("pub") == key_hex(_read_signing_key(next_path).public_key()):
             os.replace(next_path, priv_path)  # 上次已公告但沒換上：接續完成
             return
         next_path.unlink()  # 上次還沒公告：丟掉重來
-    old = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_path.read_text().strip()))
-    new = Ed25519PrivateKey.generate()
-    new_pub = new.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw)
-    _write_secret(next_path, new.private_bytes(_RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()).hex())
+    old, new = _read_signing_key(priv_path), Ed25519PrivateKey.generate()
+    new_pub = new.public_key().public_bytes_raw()
+    _write_secret(next_path, key_hex(new))
     chain.append({"pub": new_pub.hex(), "sig": old.sign(_rollover_msg(new_pub)).hex()})
     _write_atomic(chain_path, json.dumps(chain), secret=False)
     os.replace(next_path, priv_path)
+
+
+def _retry_locked(fn, tries: int = 20):
+    """Windows：模擬時共用資料夾，別台 VD 正在 os.replace 同一個檔會丟 PermissionError，稍等再試。"""
+    for left in reversed(range(tries)):
+        try:
+            return fn()
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 def load_server_public_key(key_dir) -> Ed25519PublicKey:
@@ -243,16 +243,8 @@ def load_server_public_key(key_dir) -> Ed25519PublicKey:
     跟上之後把最新公鑰寫回 server.pub，之後偷到舊私鑰的人就不能從舊金鑰另外接一條鏈。"""
     key_dir = Path(key_dir)
     pin_path = key_dir / "server.pub"
-    for attempt in range(20):
-        try:
-            pin = bytes.fromhex(pin_path.read_text().strip())
-            break
-        except PermissionError:  # Windows：別台 VD 正在 os.replace 這個檔（模擬時共用資料夾），稍等再讀
-            if attempt == 19:
-                raise
-            time.sleep(0.05)
-    chain_path = key_dir / "server_chain.json"
-    chain = json.loads(chain_path.read_text(encoding="utf-8")) if chain_path.exists() else []
+    pin = _retry_locked(lambda: read_hex(pin_path))
+    chain = read_json(key_dir / "server_chain.json", [])
     try:
         entries = [(bytes.fromhex(e["pub"]), bytes.fromhex(e["sig"])) for e in chain]
     except (TypeError, KeyError, ValueError) as e:
@@ -266,21 +258,14 @@ def load_server_public_key(key_dir) -> Ed25519PublicKey:
             raise ValueError("伺服器金鑰鏈驗不過：可能被竄改，拒絕使用") from None
         current = pub
     if current != pin:  # 一定要存下來才用：不然 VD 一直釘在舊公鑰，偷到舊私鑰的人可以另接一條鏈
-        for attempt in range(20):
-            try:
-                _write_atomic(pin_path, current.hex(), secret=False)
-                break
-            except PermissionError:  # Windows：模擬時別台 VD 正在換同一個檔，稍等再試
-                if attempt == 19:
-                    raise
-                time.sleep(0.05)
+        _retry_locked(lambda: _write_atomic(pin_path, current.hex(), secret=False))
     return Ed25519PublicKey.from_public_bytes(current)
 
 
 def load_server_secrets(key_dir, max_age_days: float = 0, now=None) -> tuple[Ed25519PrivateKey, dict]:
     """伺服器端：簽章私鑰與 VD 金鑰驗證表。"""
     server = Path(key_dir) / "server"
-    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex((server / "ed25519.key").read_text().strip()))
+    priv = _read_signing_key(server / "ed25519.key")
     table = json.loads((server / "vd_keys.json").read_text(encoding="utf-8"))
     revoked, fresh = _revoked(key_dir), _fresh(key_dir, max_age_days, now)
     return priv, {int(k): bytes.fromhex(v) for k, v in table.items() if int(k) not in revoked and fresh(k)}
@@ -324,6 +309,15 @@ def _update_header(rnd: int, pid: int, meta, run: int = 0) -> str:
     return f"update|{int(run)}|{rnd}|{pid}" + ("" if meta is None else "|" + str(meta))
 
 
+def _signature_ok(pub: Ed25519PublicKey, sig: str, message) -> bool:
+    """message 是函式：內容序列化失敗（ValueError）也算驗不過，不能讓伺服器或 VD 當掉。"""
+    try:
+        pub.verify(bytes.fromhex(sig), message())
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
 def sign_update(key, arrays: dict, rnd: int, pid: int, meta=None, run: int = 0) -> str:
     """key 是 bytes：HMAC-SHA256（完整性、鑑別性）；是 Ed25519 私鑰：數位簽章（再加上不可否認性）。"""
     msg = _payload(arrays, _update_header(rnd, pid, meta, run))
@@ -335,11 +329,7 @@ def sign_update(key, arrays: dict, rnd: int, pid: int, meta=None, run: int = 0) 
 def verify_update(key, arrays: dict, rnd: int, pid: int, tag: str, meta=None, run: int = 0) -> bool:
     """key 是 bytes：比對 HMAC；是 Ed25519 公鑰：驗簽章。"""
     if isinstance(key, Ed25519PublicKey):
-        try:
-            key.verify(bytes.fromhex(str(tag)), _payload(arrays, _update_header(rnd, pid, meta, run)))
-            return True
-        except (InvalidSignature, ValueError):
-            return False
+        return _signature_ok(key, str(tag), lambda: _payload(arrays, _update_header(rnd, pid, meta, run)))
     # 比 bytes：compare_digest 遇到非 ASCII 的 str 會拋 TypeError，惡意標籤不用金鑰就能讓聚合當掉
     return hmac.compare_digest(sign_update(key, arrays, rnd, pid, meta, run).encode(), str(tag).encode())
 
@@ -368,11 +358,7 @@ def sign_model(priv: Ed25519PrivateKey, arrays: dict, rnd: int, run: int = 0) ->
 
 
 def verify_model(pub: Ed25519PublicKey, arrays: dict, rnd: int, sig: str, run: int = 0) -> bool:
-    try:
-        pub.verify(bytes.fromhex(sig), _payload(arrays, f"global|{int(run)}|{rnd}"))
-        return True
-    except (InvalidSignature, ValueError):
-        return False
+    return _signature_ok(pub, sig, lambda: _payload(arrays, f"global|{int(run)}|{rnd}"))
 
 
 def _recover_header(rnd: int, dropped, run: int) -> bytes:
@@ -385,11 +371,7 @@ def sign_recover(priv: Ed25519PrivateKey, rnd: int, dropped, run: int = 0) -> st
 
 
 def verify_recover(pub: Ed25519PublicKey, rnd: int, dropped, sig: str, run: int = 0) -> bool:
-    try:
-        pub.verify(bytes.fromhex(sig), _recover_header(rnd, dropped, run))
-        return True
-    except (InvalidSignature, ValueError):
-        return False
+    return _signature_ok(pub, sig, lambda: _recover_header(rnd, dropped, run))
 
 
 def poison_update(global_arrays: dict, local_arrays: dict, kind: str, scale: float,
@@ -400,19 +382,20 @@ def poison_update(global_arrays: dict, local_arrays: dict, kind: str, scale: flo
     out = {}
     for k, g in global_arrays.items():
         g = np.asarray(g, dtype=np.float32)
-        if kind == "flip":
-            out[k] = (g - scale * (np.asarray(local_arrays[k], dtype=np.float32) - g)).astype(np.float32)
-        elif kind == "noise":
-            out[k] = (g + scale * rng.standard_normal(g.shape)).astype(np.float32)
-        elif kind == "hidejam":
-            # 本地已用竄改過的標籤訓練（hide_congestion），再把更新放大 scale 倍，蓋過誠實 VD 的平均
-            out[k] = (g + scale * (np.asarray(local_arrays[k], dtype=np.float32) - g)).astype(np.float32)
-        elif kind == "collude":
+        if kind == "noise":
+            bad = g + scale * rng.standard_normal(g.shape)
+        elif kind in ("flip", "hidejam", "collude"):
             d = np.asarray(local_arrays[k], dtype=np.float32) - g
-            direction = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=g.shape)
-            out[k] = (g + d + scale * np.abs(d) * direction).astype(np.float32)
+            if kind == "flip":
+                bad = g - scale * d
+            elif kind == "hidejam":
+                # 本地已用竄改過的標籤訓練（hide_congestion），再把更新放大 scale 倍，蓋過誠實 VD 的平均
+                bad = g + scale * d
+            else:
+                bad = g + d + scale * np.abs(d) * rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=g.shape)
         else:
             raise ValueError(f"未知的攻擊類型：{kind}（可用 flip、noise、collude、hidejam）")
+        out[k] = bad.astype(np.float32)
     return out
 
 

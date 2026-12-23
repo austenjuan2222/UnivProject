@@ -14,18 +14,19 @@ i < j 時 i 加上 r_ij、j 減去 r_ij，加總時全部抵銷。每輪遮罩�
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
-import os
 from pathlib import Path
 
 import numpy as np
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-_RAW = serialization.Encoding.Raw
+from security import _write_secret, key_hex, read_hex, read_json
+
 # 有限體 Z_{2^32} 上的定點數：小數 12 位元。遮罩是 [0, 2^32) 的均勻整數，加總後完全抵銷（沒有浮點誤差），
 # 上傳和 float32 一樣大。每台 VD 把 n×值限制在 ±2^31 / 2^12 / VD 數以內，加總才不會溢位。
 # LPWAN 可改用 Z_{2^16}（bits=16）：上傳再減半，但範圍只有 ±2^15 / VD 數，小數位數要跟著調低（可以是負的）。
@@ -50,14 +51,18 @@ def count_clipped(update: dict, n: int, num_vd: int, bits: int = 32, frac_bits: 
                    for v in update.values()))
 
 
+def _derive(secret: bytes, info: bytes, length: int = 32, algorithm=hashes.SHA256) -> bytes:
+    return HKDF(algorithm(), length, None, info).derive(secret)
+
+
+def _read_x25519(path: Path) -> X25519PrivateKey:
+    return X25519PrivateKey.from_private_bytes(read_hex(path))
+
+
 def _new_x25519(path: Path) -> X25519PrivateKey:
     if not path.exists():
-        raw = X25519PrivateKey.generate().private_bytes(_RAW, serialization.PrivateFormat.Raw,
-                                                        serialization.NoEncryption())
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(raw.hex())
-    return X25519PrivateKey.from_private_bytes(bytes.fromhex(path.read_text().strip()))
+        _write_secret(path, key_hex(X25519PrivateKey.generate()))
+    return _read_x25519(path)
 
 
 def provision_agreement_keys(key_dir, num_clients: int) -> None:
@@ -65,22 +70,18 @@ def provision_agreement_keys(key_dir, num_clients: int) -> None:
     伺服器也有一把（server/agree.x25519，公鑰 x25519_server.pub），VD 交出的復原種子加密給它。"""
     key_dir = Path(key_dir)
     (key_dir / "server").mkdir(parents=True, exist_ok=True)
-    os.chmod(key_dir / "server", 0o700)
+    (key_dir / "server").chmod(0o700)
     spub = _new_x25519(key_dir / "server" / "agree.x25519").public_key()
-    (key_dir / "x25519_server.pub").write_text(spub.public_bytes(_RAW, serialization.PublicFormat.Raw).hex(),
-                                               encoding="utf-8")
+    (key_dir / "x25519_server.pub").write_text(key_hex(spub), encoding="utf-8")
     pub_path = key_dir / "x25519_pub.json"
-    pubs = json.loads(pub_path.read_text(encoding="utf-8")) if pub_path.exists() else {}
+    pubs = read_json(pub_path, {})
     for pid in range(num_clients):
-        priv = _new_x25519(key_dir / f"vd-{pid}.x25519")
-        pubs[str(pid)] = priv.public_key().public_bytes(_RAW, serialization.PublicFormat.Raw).hex()
+        pubs[str(pid)] = key_hex(_new_x25519(key_dir / f"vd-{pid}.x25519").public_key())
     pub_path.write_text(json.dumps(pubs), encoding="utf-8")
 
 
 def load_agreement_keys(key_dir, pid: int) -> tuple[X25519PrivateKey, dict]:
-    key_dir = Path(key_dir)
-    priv = X25519PrivateKey.from_private_bytes(bytes.fromhex((key_dir / f"vd-{pid}.x25519").read_text().strip()))
-    return priv, load_agreement_pubs(key_dir)
+    return _read_x25519(Path(key_dir) / f"vd-{pid}.x25519"), load_agreement_pubs(key_dir)
 
 
 def load_agreement_pubs(key_dir) -> dict:
@@ -90,51 +91,62 @@ def load_agreement_pubs(key_dir) -> dict:
     out = {int(k): X25519PublicKey.from_public_bytes(bytes.fromhex(v)) for k, v in pubs.items()}
     server = key_dir / "x25519_server.pub"
     if server.exists():  # 只有斷線復原要用；VD 訓練不因少這個檔案而失敗
-        out["server"] = X25519PublicKey.from_public_bytes(bytes.fromhex(server.read_text(encoding="utf-8").strip()))
+        out["server"] = X25519PublicKey.from_public_bytes(read_hex(server))
     return out
 
 
 def load_server_agreement_key(key_dir) -> X25519PrivateKey:
-    return X25519PrivateKey.from_private_bytes(
-        bytes.fromhex((Path(key_dir) / "server" / "agree.x25519").read_text().strip()))
+    return _read_x25519(Path(key_dir) / "server" / "agree.x25519")
 
 
-def _seal_aead(my_priv: X25519PrivateKey, their_pub: X25519PublicKey) -> ChaCha20Poly1305:
-    shared = my_priv.exchange(their_pub)
-    return ChaCha20Poly1305(HKDF(hashes.SHA256(), 32, None, b"secagg-seal").derive(shared))
+# ---- 加密一個小秘密（復原種子、秘密分享的份）：X25519 共享金鑰 → HKDF → ChaCha20-Poly1305 ----
+def _aead(my_priv: X25519PrivateKey, their_pub: X25519PublicKey, info: bytes) -> ChaCha20Poly1305:
+    return ChaCha20Poly1305(_derive(my_priv.exchange(their_pub), info))
 
 
-def _seal_aad(me: int, j: int, rnd: int, run: int, kind: str = "seal") -> bytes:
-    return f"secagg-{kind}|{int(run)}|{int(rnd)}|{int(me)}|{int(j)}".encode()
+def _aad(kind: str, owner: int, other: int, rnd: int, run: int) -> bytes:
+    """綁用途、執行、輪次和這對 VD。kind 區分自我遮罩種子的份（share）和臨時私鑰的份（eshare）：
+    伺服器不能拿其中一種冒充另一種。"""
+    return f"secagg-{kind}|{int(run)}|{int(rnd)}|{int(owner)}|{int(other)}".encode()
+
+
+def _nonce(aad: bytes) -> bytes:
+    # 每把金鑰對每個 (用途, 執行, 輪次, VD 對) 只加密同一份明文，所以 nonce 可以取 AAD 的雜湊
+    return hashlib.sha256(aad).digest()[:12]
+
+
+def _encrypt(aead: ChaCha20Poly1305, plain: bytes, aad: bytes) -> str:
+    return aead.encrypt(_nonce(aad), plain, aad).hex()
+
+
+def _decrypt(aead: ChaCha20Poly1305, ct, aad: bytes, length: int) -> bytes | None:
+    """格式錯、驗不過或明文長度不對都回傳 None。"""
+    try:
+        plain = aead.decrypt(_nonce(aad), bytes.fromhex(str(ct)), aad)
+    except (InvalidTag, ValueError, TypeError):
+        return None
+    return plain if len(plain) == length else None
+
+
+def _open_all(sealed: dict, me: int, server_priv, vd_pub, rnd: int, run: int, kind: str, length: int) -> dict | None:
+    """伺服器端解開一台 VD 交出的所有密文；任何一個解不開就回傳 None（整輪復原放棄）。"""
+    aead = _aead(server_priv, vd_pub, b"secagg-seal")
+    out = {int(j): _decrypt(aead, x, _aad(kind, me, j, rnd, run), length) for j, x in sealed.items()}
+    return None if None in out.values() else out
 
 
 def seal_seeds(seeds: dict, me: int, my_priv: X25519PrivateKey, server_pub: X25519PublicKey, rnd: int,
                run: int = 0) -> dict[int, str]:
-    """VD 把復原種子加密給伺服器（X25519 共享金鑰 → ChaCha20-Poly1305）：沒有 TLS 時中間人讀不到，
-    改過也會被發現（不然改一個位元就會默默算錯遮罩、毀掉全域模型）。執行、輪次、這對 VD 放在 AAD。"""
-    aead = _seal_aead(my_priv, server_pub)
-    # 每把金鑰對每個 (執行, 輪次, VD 對) 只加密同一份明文；用 AAD 綁定，nonce 取 AAD 的雜湊前 12 bytes
-    return {int(j): aead.encrypt(_nonce(me, j, rnd, run), bytes.fromhex(x), _seal_aad(me, j, rnd, run)).hex()
-            for j, x in seeds.items()}
-
-
-def _nonce(me, j, rnd, run) -> bytes:
-    return hashlib.sha256(_seal_aad(me, j, rnd, run)).digest()[:12]
+    """VD 把復原種子加密給伺服器：沒有 TLS 時中間人讀不到，改過也會被發現
+    （不然改一個位元就會默默算錯遮罩、毀掉全域模型）。"""
+    aead = _aead(my_priv, server_pub, b"secagg-seal")
+    return {int(j): _encrypt(aead, bytes.fromhex(x), _aad("seal", me, j, rnd, run)) for j, x in seeds.items()}
 
 
 def open_seeds(sealed: dict, me: int, server_priv: X25519PrivateKey, vd_pub: X25519PublicKey, rnd: int,
                run: int = 0) -> dict[int, str] | None:
-    """伺服器端解開；任何一個密文格式錯或驗不過就回傳 None（整輪復原放棄）。"""
-    aead, out = _seal_aead(server_priv, vd_pub), {}
-    for j, x in sealed.items():
-        try:
-            seed = aead.decrypt(_nonce(me, j, rnd, run), bytes.fromhex(str(x)), _seal_aad(me, j, rnd, run))
-        except (InvalidTag, ValueError, TypeError):
-            return None
-        if len(seed) != 32:
-            return None
-        out[int(j)] = seed.hex()
-    return out
+    out = _open_all(sealed, me, server_priv, vd_pub, rnd, run, "seal", 32)
+    return out and {j: seed.hex() for j, seed in out.items()}
 
 
 def pair_seed(my_priv: X25519PrivateKey, their_pub: X25519PublicKey, me: int, other: int, rnd: int,
@@ -154,8 +166,14 @@ def _mask(seed: bytes, shape, dtype=np.uint32) -> np.ndarray:
 
 def self_seed(my_priv: X25519PrivateKey, me: int, rnd: int, run: int = 0) -> bytes:
     """雙重遮罩的自我遮罩種子：只有這台 VD 算得出來（從自己的私鑰導出），每輪、每次執行不同。"""
-    raw = my_priv.private_bytes(_RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption())
-    return HKDF(hashes.SHA256(), 32, None, f"secagg-self|{int(run)}|{int(me)}|{int(rnd)}".encode()).derive(raw)
+    return _derive(my_priv.private_bytes_raw(), f"secagg-self|{int(run)}|{int(me)}|{int(rnd)}".encode())
+
+
+def _add_mask(out: dict, seed: bytes, sign: int = 1) -> None:
+    """就地加上（或減去）由種子展開的遮罩；無號整數運算自動 mod 2^bits。"""
+    for i, k in enumerate(sorted(out)):
+        m = _mask(seed + i.to_bytes(4, "little"), out[k].shape, out[k].dtype)
+        out[k] = out[k] + m if sign > 0 else out[k] - m
 
 
 def mask_update(update: dict, n: int, me: int, pids, my_priv, pubs: dict, rnd: int, run: int = 0,
@@ -169,20 +187,14 @@ def mask_update(update: dict, n: int, me: int, pids, my_priv, pubs: dict, rnd: i
     # 定點數範圍照「加總的 VD 數」算（只和鄰居遮罩時 pids 比總數少）
     nv = int(num_vd) if num_vd is not None else len(pids)
     out = {k: _encode(n * np.asarray(v, dtype=np.float64), nv, bits, frac_bits) for k, v in update.items()}
-    dt = _RING[bits][0]
     if self_mask:
-        seed = self_seed(my_priv, me, rnd, run)
-        for i, k in enumerate(sorted(out)):
-            out[k] += _mask(seed + i.to_bytes(4, "little"), out[k].shape, dt)
+        _add_mask(out, self_seed(my_priv, me, rnd, run))
     for other in pids:
-        if other == me:
-            continue
-        # 自我遮罩一律用長期私鑰導出；成對遮罩可改用這輪的臨時金鑰（pair_priv／pair_pubs）
-        seed = (pair_seed(pair_priv, pair_pubs[other], me, other, rnd, run) if pair_priv is not None
-                else pair_seed(my_priv, pubs[other], me, other, rnd, run))
-        for i, k in enumerate(sorted(out)):
-            m = _mask(seed + i.to_bytes(4, "little"), out[k].shape, dt)
-            out[k] = out[k] + m if me < other else out[k] - m  # 無號整數運算自動 mod 2^bits
+        if other != me:
+            # 自我遮罩一律用長期私鑰導出；成對遮罩可改用這輪的臨時金鑰（pair_priv／pair_pubs）
+            seed = (pair_seed(pair_priv, pair_pubs[other], me, other, rnd, run) if pair_priv is not None
+                    else pair_seed(my_priv, pubs[other], me, other, rnd, run))
+            _add_mask(out, seed, 1 if me < other else -1)
     return out
 
 
@@ -197,9 +209,7 @@ def drop_correction(revealed: dict, like: dict) -> dict:
     out = {k: np.zeros(np.shape(v), dtype=np.asarray(v).dtype) for k, v in like.items()}
     for i, seeds in revealed.items():
         for j, seed in seeds.items():
-            for idx, k in enumerate(sorted(out)):
-                m = _mask(bytes.fromhex(seed) + idx.to_bytes(4, "little"), out[k].shape, out[k].dtype)
-                out[k] = out[k] + m if int(i) <= int(j) else out[k] - m
+            _add_mask(out, bytes.fromhex(seed), 1 if int(i) <= int(j) else -1)
     return out
 
 
@@ -275,7 +285,7 @@ def prune_present(present, n: int, k: int, rnd: int, run: int = 0) -> set:
 
 def shamir_split(secret: bytes, ids, t: int) -> dict[int, int]:
     # 係數由種子導出（HKDF）：同一顆種子重算得到同樣的份，加密時就不會用同一個 nonce 加密不同明文
-    stream = HKDF(hashes.SHA512(), 66 * max(int(t) - 1, 1), None, b"secagg-shamir-coeffs").derive(secret)
+    stream = _derive(secret, b"secagg-shamir-coeffs", 66 * max(int(t) - 1, 1), hashes.SHA512)
     coeffs = [int.from_bytes(secret, "big")] + [int.from_bytes(stream[66 * i:66 * (i + 1)], "big") % SHAMIR_P
                                                 for i in range(int(t) - 1)]
     out = {}
@@ -315,18 +325,16 @@ def consistency_threshold(n: int) -> int:
 
 def ephemeral_key(my_priv: X25519PrivateKey, me: int, rnd: int, run: int = 0) -> X25519PrivateKey:
     """每輪的臨時金鑰（成對遮罩用）：從長期私鑰導出，只有自己算得出；還原它只會洩漏這一輪的成對種子。"""
-    raw = my_priv.private_bytes(_RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     return X25519PrivateKey.from_private_bytes(
-        HKDF(hashes.SHA256(), 32, None, f"secagg-eph|{int(run)}|{int(me)}|{int(rnd)}".encode()).derive(raw))
+        _derive(my_priv.private_bytes_raw(), f"secagg-eph|{int(run)}|{int(me)}|{int(rnd)}".encode()))
 
 
 def eph_bytes(key: X25519PrivateKey) -> bytes:
-    return key.private_bytes(_RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    return key.private_bytes_raw()
 
 
 def _pair_hmac(my_priv: X25519PrivateKey, their_pub: X25519PublicKey, info: bytes, msg: str) -> str:
-    import hmac
-    key = HKDF(hashes.SHA256(), 32, None, info).derive(my_priv.exchange(their_pub))
+    key = _derive(my_priv.exchange(their_pub), info)
     return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
 
 
@@ -348,60 +356,34 @@ def consist_mac(my_priv: X25519PrivateKey, their_pub: X25519PublicKey, sender: i
                       f"|k={int(k)}{tail}")
 
 
-def _share_aead(my_priv: X25519PrivateKey, their_pub: X25519PublicKey) -> ChaCha20Poly1305:
-    return ChaCha20Poly1305(HKDF(hashes.SHA256(), 32, None, b"secagg-share").derive(my_priv.exchange(their_pub)))
-
-
-def _share_aad(owner: int, holder: int, rnd: int, run: int, kind: str = "share") -> bytes:
-    # kind 區分自我遮罩種子的份（share）和臨時私鑰的份（eshare）：伺服器不能拿其中一種冒充另一種
-    return f"secagg-{kind}|{int(run)}|{int(rnd)}|{int(owner)}|{int(holder)}".encode()
-
-
 def encrypt_shares(secret: bytes, me: int, pids, my_priv: X25519PrivateKey, pubs: dict, rnd: int, run: int = 0,
                    t: int | None = None, kind: str = "share") -> dict[int, str]:
     """切份並各自加密給持有者（只有持有者解得開；AAD 綁執行、輪次、擁有者、持有者）。"""
     pids = [int(j) for j in pids]
     shares = shamir_split(secret, pids, t or shamir_threshold(len(pids)))
-    out = {}
-    for j, y in shares.items():
-        aad = _share_aad(me, j, rnd, run, kind)
-        out[j] = _share_aead(my_priv, pubs[j]).encrypt(hashlib.sha256(aad).digest()[:12],
-                                                       y.to_bytes(_SHARE_LEN, "big"), aad).hex()
-    return out
+    return {j: _encrypt(_aead(my_priv, pubs[j], b"secagg-share"), y.to_bytes(_SHARE_LEN, "big"), _aad(kind, me, j, rnd, run))
+            for j, y in shares.items()}
 
 
 def open_share(ct: str, owner: int, holder: int, holder_priv: X25519PrivateKey, pubs: dict, rnd: int,
                run: int = 0, kind: str = "share") -> int | None:
-    aad = _share_aad(owner, holder, rnd, run, kind)
     try:
-        y = _share_aead(holder_priv, pubs[int(owner)]).decrypt(hashlib.sha256(aad).digest()[:12],
-                                                               bytes.fromhex(str(ct)), aad)
-    except (InvalidTag, ValueError, TypeError, KeyError):
+        aead = _aead(holder_priv, pubs[int(owner)], b"secagg-share")
+    except (ValueError, TypeError, KeyError):
         return None
-    return int.from_bytes(y, "big") if len(y) == _SHARE_LEN else None
+    y = _decrypt(aead, ct, _aad(kind, owner, holder, rnd, run), _SHARE_LEN)
+    return None if y is None else int.from_bytes(y, "big")
 
 
 def seal_shares(shares: dict, me: int, my_priv: X25519PrivateKey, server_pub: X25519PublicKey, rnd: int,
                 run: int = 0, kind: str = "share") -> dict[int, str]:
     """VD 把解開的份再加密給伺服器（和種子用同一把金鑰，AAD 標明是份）。"""
-    aead = _seal_aead(my_priv, server_pub)
-    out = {}
-    for i, y in shares.items():
-        aad = _seal_aad(me, i, rnd, run, kind)
-        out[int(i)] = aead.encrypt(hashlib.sha256(aad).digest()[:12], int(y).to_bytes(_SHARE_LEN, "big"), aad).hex()
-    return out
+    aead = _aead(my_priv, server_pub, b"secagg-seal")
+    return {int(i): _encrypt(aead, int(y).to_bytes(_SHARE_LEN, "big"), _aad(kind, me, i, rnd, run))
+            for i, y in shares.items()}
 
 
 def open_shares(sealed: dict, me: int, server_priv: X25519PrivateKey, vd_pub: X25519PublicKey, rnd: int,
                 run: int = 0, kind: str = "share") -> dict[int, int] | None:
-    aead, out = _seal_aead(server_priv, vd_pub), {}
-    for i, x in sealed.items():
-        aad = _seal_aad(me, i, rnd, run, kind)
-        try:
-            y = aead.decrypt(hashlib.sha256(aad).digest()[:12], bytes.fromhex(str(x)), aad)
-        except (InvalidTag, ValueError, TypeError):
-            return None
-        if len(y) != _SHARE_LEN:
-            return None
-        out[int(i)] = int.from_bytes(y, "big")
-    return out
+    out = _open_all(sealed, me, server_priv, vd_pub, rnd, run, kind, _SHARE_LEN)
+    return out and {i: int.from_bytes(y, "big") for i, y in out.items()}
