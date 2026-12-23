@@ -21,7 +21,7 @@ def table(data, fold, tags, base):
         if not ss: continue
         v = [mae(R[(data, t, fold, s)]) for s in ss]; b = [mae(R[(data, base, fold, s)]) for s in ss]
         d = np.array(v) - np.array(b)
-        m, sd, lo, hi = ci(v); dm, dsd, dlo, dhi = ci(d)
+        m, sd, lo, hi = ci(v); dm, _, dlo, dhi = ci(d)
         p = stats.ttest_rel(v, b).pvalue if len(ss) > 1 and t != base else np.nan
         eps = R[(data, t, fold, ss[0])]["eps"]
         print(f"{t:10s} n={len(ss):2d} ε={eps:7.2f} MAE {m:.3f} (SD {sd:.3f}, 95%CI {lo:.3f}–{hi:.3f}) | Δ vs {base} {dm:+.3f} [{dlo:+.3f},{dhi:+.3f}] p={p:.3g}")
@@ -46,7 +46,6 @@ def blocks(data, a, b, fold=-1, L=288, B=5000):
     parts = np.split(d, np.cumsum(sizes)[:-1]); nb = min(len(p) for p in parts) // L
     day = np.array([[p[j*L:(j+1)*L].mean() for j in range(nb)] for p in parts]).mean(0)  # per-day diff
     rng = np.random.default_rng(0); boot = [day[rng.integers(0, nb, nb)].mean() for _ in range(B)]
-    nbin = np.array([[p[j*L:(j+1)*L].mean() for j in range(nb)] for p in parts])
     # lag-1 autocorrelation of per-sample diff (shows samples are not independent)
     ac = np.mean([np.corrcoef(p[:-1], p[1:])[0, 1] for p in parts])
     neff = len(d) * (1 - ac) / (1 + ac)
@@ -64,4 +63,3 @@ for t in ["sg0.5","sg1.1","sg3"]:
     m,sd,lo,hi=ci(v-b); print(t, f"Δ {m:+.4f} [{lo:+.4f},{hi:+.4f}] p={stats.ttest_rel(v,b).pvalue:.3g} wilcoxon p={stats.wilcoxon(v,b).pvalue:.3g}")
 v=np.array([mae(R[("processed_28d","sg1.1",-1,s)]) for s in range(1,11)]); b=np.array([mae(R[("processed_28d","sg-1",-1,s)]) for s in range(1,11)])
 print("σ1.1 vs nodp wilcoxon p", stats.wilcoxon(v,b).pvalue)
-from statsmodels.stats.power import TTestPower

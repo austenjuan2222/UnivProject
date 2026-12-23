@@ -55,30 +55,31 @@ def pair_within(d: dict, cfg_a: str, cfg_b: str) -> list[tuple[str, float, float
     return [(f"seed{s}", sa[s], sb[s]) for s in sorted(sa) if s in sb]
 
 
+def mean_ci(xs) -> tuple[float, float, float]:
+    """平均與 95% t 信賴區間（平均, 下限, 上限）。"""
+    m, h = statistics.fmean(xs), stats.t.ppf(0.975, len(xs) - 1) * statistics.stdev(xs) / math.sqrt(len(xs))
+    return m, m - h, m + h
+
+
 def paired_summary(pairs) -> dict:
-    diffs = [b - a for _, a, b in pairs]
-    n = len(diffs)
-    if n < 2:
-        raise ValueError(f"配對數只有 {n}，至少要 2 組")
-    mean = statistics.fmean(diffs)
+    a, b = [p[1] for p in pairs], [p[2] for p in pairs]
+    diffs = [y - x for x, y in zip(a, b)]
+    if len(diffs) < 2:
+        raise ValueError(f"配對數只有 {len(diffs)}，至少要 2 組")
+    mean, low, high = mean_ci(diffs)
     sd = statistics.stdev(diffs)
-    se = sd / math.sqrt(n)
-    tcrit = stats.t.ppf(0.975, n - 1)
+    t = p_t = p_w = float("nan")
     if sd > 0:
-        t_res = stats.ttest_rel([b for _, _, b in pairs], [a for _, a, _ in pairs])
-        t, p_t = float(t_res.statistic), float(t_res.pvalue)
-    else:
-        t, p_t = float("nan"), float("nan")
+        t, p_t = map(float, stats.ttest_rel(b, a))
     try:
-        p_w = float(stats.wilcoxon(diffs, method="exact").pvalue) if any(diffs) else float("nan")
+        if any(diffs):
+            p_w = float(stats.wilcoxon(diffs, method="exact").pvalue)
     except ValueError:
-        p_w = float("nan")
-    return {"n": n, "mean_a": statistics.fmean(a for _, a, _ in pairs),
-            "mean_b": statistics.fmean(b for _, _, b in pairs),
-            "mean_diff": mean, "ci_low": mean - tcrit * se, "ci_high": mean + tcrit * se,
+        pass
+    return {"n": len(diffs), "mean_a": statistics.fmean(a), "mean_b": statistics.fmean(b),
+            "mean_diff": mean, "ci_low": low, "ci_high": high,
             "dz": mean / sd if sd > 0 else float("nan"),  # 帶正負號的 Cohen's d_z
-            "t": t, "p_t": p_t, "p_wilcoxon": p_w,
-            "n_b_better": sum(x < 0 for x in diffs)}
+            "t": t, "p_t": p_t, "p_wilcoxon": p_w, "n_b_better": sum(x < 0 for x in diffs)}
 
 
 def fmt(s: dict, label_a: str, label_b: str, metric: str) -> str:

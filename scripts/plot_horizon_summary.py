@@ -13,13 +13,8 @@ import statistics
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plot_privacy_tradeoff import _num, _rows  # noqa: E402
+from plotkit import num, plt, root_and_out, save_figure, seed_dots, style_axes, summary_rows  # noqa: E402
 
 # 設定 → 預測距離（分鐘）→ [(batch, run 名稱前綴)]
 SOURCES = {
@@ -62,14 +57,10 @@ def collect(root: Path) -> dict:
     out = {}
     for label, by_h in SOURCES.items():
         for h, srcs in by_h.items():
-            rows = [r for b, p in srcs for r in _rows(root, b, p)]
+            rows = [r for b, p in srcs for r in summary_rows(root, b, p)]
             for key, col in (("g", "final_mae_kmh"), ("ft", "finetuned_mae_kmh")):
-                vals = []
-                for r in rows:
-                    mae, naive = _num(r[col]), _num(r["naive_mae_kmh"])
-                    if mae is not None and naive:
-                        vals.append(100 * (naive - mae) / naive)
-                if vals:
+                pairs = [(num(r[col]), num(r["naive_mae_kmh"])) for r in rows]
+                if vals := [100 * (naive - mae) / naive for mae, naive in pairs if mae is not None and naive]:
                     out.setdefault(label, {}).setdefault(key, []).append((h, vals))
     return out
 
@@ -82,40 +73,27 @@ def plot(data: dict, out: Path) -> None:
             if key not in series:
                 continue
             color, marker = STYLE[label]
-            pts = sorted(series[key])
-            xs = [h + offsets[label] for h, _ in pts]
-            means = [statistics.fmean(v) for _, v in pts]  # noqa: F841
+            by_h = dict(series[key])
+            hs = (5, 15, 30)
             # 缺的預測距離留空（NaN 斷線），不在中間內插
-            by_h = dict(zip([h for h, _ in pts], means))
-            line_x = [h + offsets[label] for h in (5, 15, 30)]
-            line_y = [by_h.get(h, float("nan")) for h in (5, 15, 30)]
-            ax.plot(line_x, line_y, color=color, marker=marker, markersize=6, linewidth=1.3, label=label, zorder=3)
-            for x, (_, vals) in zip(xs, pts):
-                ax.scatter([x] * len(vals), vals, facecolors="none", edgecolors=color, marker=marker,
-                           s=18, linewidths=0.8, zorder=2)
+            ax.plot([h + offsets[label] for h in hs], [statistics.fmean(by_h.get(h, [float("nan")])) for h in hs],
+                    color=color, marker=marker, markersize=6, linewidth=1.3, label=label, zorder=3)
+            for h, vals in sorted(by_h.items()):
+                seed_dots(ax, [h + offsets[label]] * len(vals), vals, color, marker)
         ax.axhline(0, color="#999999", linestyle="--", linewidth=1)
         ax.text(31.5, 0.3, "naive", color="#777777", fontsize=7, ha="right")
         ax.set_xticks([5, 15, 30], ["5 min", "15 min", "30 min"])
         ax.set_xlim(2, 33)
-        ax.set_xlabel("Forecast horizon")
-        ax.set_title(title, loc="left", fontsize=10)
-        ax.grid(axis="y", color="#e6e6e6", linewidth=0.7)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
+        style_axes(ax, title, "Forecast horizon")
     axes[0].set_ylabel("Improvement over naive (%), higher is better")
     h, lab = axes[0].get_legend_handles_labels()
     fig.legend(h, lab, loc="lower center", ncol=3, frameon=False, fontsize=7.5)
-    fig.suptitle("256 VDs, 28 days: every DP setting beats naive at 5/15/30 min (open = each seed, filled = mean)",
-                 fontsize=9.5, x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0.13, 1, 0.95))
-    fig.savefig(out)
-    plt.close(fig)
+    save_figure(fig, out, "256 VDs, 28 days: every DP setting beats naive at 5/15/30 min (open = each seed, filled = mean)",
+                0.13, 0.95)
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    root = Path(argv[0]) if argv else Path("results")
-    out = Path(argv[1]) if len(argv) > 1 else root / "horizon_summary_256.png"
+    root, out = root_and_out(argv, "horizon_summary_256.png")
     data = collect(root)
     if not data:
         print(f"{root} 底下找不到結果")

@@ -11,16 +11,12 @@
 """
 from __future__ import annotations
 
-import csv
-import math
 import statistics
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plotkit import num, nums, plt, root_and_out, save_figure, seed_dots, style_axes, summary_rows  # noqa: E402
 
 OKABE = {"record": "#0072B2", "client": "#D55E00", "both": "#009E73", "nodp": "#000000", "naive": "#999999"}
 
@@ -37,37 +33,25 @@ GROUPS = [
 NODP = [("d256", "nodp"), ("d256s", "nodp_seed2"), ("d256s3", "nodp")]
 
 
-def _rows(root: Path, batch: str, prefix: str):
-    for f in sorted((root / batch).glob("*/summary.csv")):
-        with f.open(encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                if r["run"] == prefix or r["run"].startswith(prefix):
-                    yield r
+def _rows(root: Path, srcs) -> list[dict]:
+    return [r for b, p in srcs for r in summary_rows(root, b, p)]
 
 
-def _num(x):
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if math.isfinite(v) else None
+def _maes(rows: list[dict]) -> dict:
+    return {"g": nums(rows, "final_mae_kmh"), "ft": nums(rows, "finetuned_mae_kmh")}
 
 
 def collect(root: Path):
     out = []
     for kind, label, srcs in GROUPS:
-        rows = [r for b, p in srcs for r in _rows(root, b, p)]
+        rows = _rows(root, srcs)
         if not rows:
             continue
-        eps_g = _num(rows[0]["final_epsilon"])
-        eps_ft = eps_g if kind == "both" else (_num(rows[0].get("finetuned_epsilon")) or eps_g)
-        out.append({"kind": kind, "label": label, "n": len(rows), "eps": eps_g, "eps_ft": eps_ft,
-                    "g": [_num(r["final_mae_kmh"]) for r in rows],
-                    "ft": [_num(r["finetuned_mae_kmh"]) for r in rows],
-                    "naive": _num(rows[0]["naive_mae_kmh"])})
-    nod = [r for b, p in NODP for r in _rows(root, b, p)]
-    nodp = {"g": [_num(r["final_mae_kmh"]) for r in nod], "ft": [_num(r["finetuned_mae_kmh"]) for r in nod]}
-    return out, nodp
+        eps_g = num(rows[0]["final_epsilon"])
+        eps_ft = eps_g if kind == "both" else (num(rows[0].get("finetuned_epsilon")) or eps_g)
+        out.append({"kind": kind, "label": label, "n": len(rows), "eps": eps_g, "eps_ft": eps_ft, **_maes(rows),
+                    "naive": num(rows[0]["naive_mae_kmh"])})
+    return out, _maes(_rows(root, NODP))
 
 
 def plot(groups, nodp, out: Path):
@@ -79,21 +63,18 @@ def plot(groups, nodp, out: Path):
         for kind in ("record", "client", "both"):
             gs = sorted((g for g in groups if g["kind"] == kind), key=lambda g: g[epskey])
             xs = [g[epskey] for g in gs]
-            means = [statistics.fmean(v for v in g[key] if v is not None) for g in gs]
+            means = [statistics.fmean(g[key]) for g in gs]
             ax.plot(xs, means, color=OKABE[kind], linewidth=1.2, alpha=0.6, zorder=1)
             for g, m in zip(gs, means):
-                vals = [v for v in g[key] if v is not None]
-                ax.scatter([g[epskey]] * len(vals), vals, facecolors="none", edgecolors=OKABE[kind],
-                           marker=marker[kind], s=22, linewidths=0.9, zorder=2)
+                seed_dots(ax, [g[epskey]] * len(g[key]), g[key], OKABE[kind], marker[kind], size=22, width=0.9)
                 ax.scatter([g[epskey]], [m], color=OKABE[kind], marker=marker[kind], s=55, zorder=3)
                 if kind == "both" and key == "ft":
                     continue  # 和 client σ=8 同一個 ε，圖例已說明
-                ax.annotate(f"{g['label']} (n={len(vals)})" if key == "g" else f"ε={g[epskey]:.2f}",
+                ax.annotate(f"{g['label']} (n={len(g[key])})" if key == "g" else f"ε={g[epskey]:.2f}",
                             (g[epskey], m), textcoords="offset points", ha="right" if kind == "both" else "center",
                             xytext={"record": (0, -14), "client": (0, 9), "both": (-4, 12)}[kind],
                             fontsize=6.5, color=OKABE[kind])
-        nd = [v for v in nodp[key] if v is not None]
-        if nd:
+        if nd := nodp[key]:
             ax.axhline(statistics.fmean(nd), color=OKABE["nodp"], linestyle=":", linewidth=1,
                        label=f"No DP (mean of {len(nd)} seeds)")
         ax.axhline(naive, color=OKABE["naive"], linestyle="--", linewidth=1, label=f"Naive: next = last ({naive:.3f})")
@@ -101,32 +82,20 @@ def plot(groups, nodp, out: Path):
         ax.set_xticks([0.5, 0.75, 1, 1.5, 2, 3], ["0.5", "0.75", "1", "1.5", "2", "3"], fontsize=7.5)
         ax.set_xlim(0.5, 3.2)
         ax.minorticks_off()
-        ax.set_xlabel("Privacy budget ε (log scale, δ=1e-5; smaller = stronger)")
-        ax.set_title(title, loc="left", fontsize=10)
-        ax.grid(axis="y", color="#e6e6e6", linewidth=0.7)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
+        style_axes(ax, title, "Privacy budget ε (log scale, δ=1e-5; smaller = stronger)")
     axes[0].set_ylabel("Test MAE (km/h), lower is better")
-    handles = [plt.Line2D([], [], color=OKABE["record"], marker="o", linestyle="-",
-                          label="Record-level DP (protects single measurements)"),
-               plt.Line2D([], [], color=OKABE["client"], marker="s", linestyle="-",
-                          label="Client-level DP (protects a whole VD)"),
-               plt.Line2D([], [], color=OKABE["both"], marker="D", linestyle="",
-                          label="Both layers (x = whole-VD ε; record ε 2.54)")]
+    handles = [plt.Line2D([], [], color=OKABE[k], marker=marker[k], linestyle=ls, label=text) for k, ls, text in (
+        ("record", "-", "Record-level DP (protects single measurements)"),
+        ("client", "-", "Client-level DP (protects a whole VD)"),
+        ("both", "", "Both layers (x = whole-VD ε; record ε 2.54)"))]
     h2, l2 = axes[0].get_legend_handles_labels()
     fig.legend(handles + h2, [h.get_label() for h in handles] + l2, loc="lower center", ncol=2,
                frameon=False, fontsize=7.5)
-    fig.suptitle("256 VDs, 28 days, 5-min horizon: privacy vs accuracy (open = each seed, filled = mean)",
-                 fontsize=9.5, x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0.17, 1, 0.95))
-    fig.savefig(out)
-    plt.close(fig)
+    save_figure(fig, out, "256 VDs, 28 days, 5-min horizon: privacy vs accuracy (open = each seed, filled = mean)", 0.17, 0.95)
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    root = Path(argv[0]) if argv else Path("results")
-    out = Path(argv[1]) if len(argv) > 1 else root / "privacy_tradeoff_256.png"
+    root, out = root_and_out(argv, "privacy_tradeoff_256.png")
     groups, nodp = collect(root)
     if not groups:
         print(f"{root} 底下找不到 256 VD 的結果")

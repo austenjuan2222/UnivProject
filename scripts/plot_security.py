@@ -8,16 +8,12 @@ x 軸用對數刻度，因為被攻擊時誤差可能大上好幾倍。虛線是
 """
 from __future__ import annotations
 
-import csv
-import math
 import statistics
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plotkit import num, nums, plt, root_and_out, save_figure, seed_dots, style_axes, summary_rows  # noqa: E402
 
 # (標籤, batch, 分組)；分組決定顏色
 SCENARIOS = [
@@ -50,32 +46,12 @@ SCENARIOS = [
 COLORS = {"base": "#0072B2", "attack": "#D55E00", "defended": "#009E73"}  # Okabe-Ito
 
 
-def _num(x):
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if math.isfinite(v) else None
-
-
-def load(root: Path, batch: str, prefix: str = "dp_sigma1.1") -> list[dict]:
-    rows = []
-    for f in sorted((root / batch).glob("*/summary.csv")):
-        with f.open(encoding="utf-8") as fh:
-            rows += [r for r in csv.DictReader(fh) if r["run"].startswith(prefix)]
-    return rows
-
-
 def collect(root: Path) -> list[dict]:
     out = []
     for label, batch, group in SCENARIOS:
-        rows = load(root, batch)
-        if not rows:
-            continue
-        out.append({"label": label, "group": group, "n": len(rows),
-                    "g": [v for v in (_num(r["final_mae_kmh"]) for r in rows) if v is not None],
-                    "ft": [v for v in (_num(r["finetuned_mae_kmh"]) for r in rows) if v is not None],
-                    "naive": _num(rows[0]["naive_mae_kmh"])})
+        if rows := summary_rows(root, batch, "dp_sigma1.1"):
+            out.append({"label": label, "group": group, "n": len(rows), "g": nums(rows, "final_mae_kmh"),
+                        "ft": nums(rows, "finetuned_mae_kmh"), "naive": num(rows[0]["naive_mae_kmh"])})
     return out
 
 
@@ -87,40 +63,29 @@ def plot(data: list[dict], out: Path) -> None:
         for y, d in zip(ys, data):
             c = COLORS[d["group"]]
             if d[key]:
-                ax.scatter(d[key], [y] * len(d[key]), facecolors="none", edgecolors=c, s=22, linewidths=0.9)
+                seed_dots(ax, d[key], [y] * len(d[key]), c, size=22, width=0.9)
                 ax.scatter([statistics.fmean(d[key])], [y], color=c, s=50, zorder=3)
         ax.axvline(data[0]["naive"], color="#999999", linestyle="--", linewidth=1)
         ax.text(data[0]["naive"], -0.7, " naive", color="#777777", fontsize=7, va="bottom")
         ax.set_xscale("log")
-        ax.set_xlabel("Test MAE (km/h, log scale), lower is better")
-        ax.set_title(title, loc="left", fontsize=10)
-        ax.grid(axis="x", color="#e6e6e6", linewidth=0.7)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
+        style_axes(ax, title, "Test MAE (km/h, log scale), lower is better", grid="x")
     axes[0].set_yticks(ys, [d["label"] for d in data], fontsize=8)
     handles = [plt.Line2D([], [], color=COLORS[g], marker="o", linestyle="", label=l)
                for g, l in (("base", "Normal operation"), ("attack", "Under attack, undefended"),
                             ("defended", "Under attack, defended"))]
     fig.legend(handles=handles, loc="lower center", ncol=3, frameon=False, fontsize=8)
-    fig.suptitle("32 VDs, record-level DP σ=1.1: attacks and defences (open = each seed, filled = mean)",
-                 fontsize=9.5, x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0.06, 1, 0.96))
-    fig.savefig(out)
-    plt.close(fig)
+    save_figure(fig, out, "32 VDs, record-level DP σ=1.1: attacks and defences (open = each seed, filled = mean)", 0.06, 0.96)
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    root = Path(argv[0]) if argv else Path("results")
-    out = Path(argv[1]) if len(argv) > 1 else root / "security_32.png"
+    root, out = root_and_out(argv, "security_32.png")
     data = collect(root)
     if not data:
         print(f"{root} 底下找不到結果")
         return 1
     plot(data, out)
     for d in data:
-        g = f"{statistics.fmean(d['g']):.3f}" if d["g"] else "–"
-        ft = f"{statistics.fmean(d['ft']):.3f}" if d["ft"] else "–"
+        g, ft = (f"{statistics.fmean(v):.3f}" if v else "–" for v in (d["g"], d["ft"]))
         print(f"{d['label']:<40} n={d['n']}  global {g}  fine-tuned {ft}  (naive {d['naive']:.3f})")
     print(f"已輸出 {out}")
     return 0

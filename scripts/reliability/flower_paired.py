@@ -36,7 +36,7 @@ for metric in ("global", "ft"):
                 continue
             r = d[(ref, metric)]; ks = sorted(set(v) & set(r))
             diff = np.array([v[k] - r[k] for k in ks])
-            _, dsd, dlo, dhi = ci(diff)
+            _, _, dlo, dhi = ci(diff)
             p = stats.ttest_rel([v[k] for k in ks], [r[k] for k in ks]).pvalue
             line += f" | vs {ref} {diff.mean():+.3f} [{dlo:+.3f},{dhi:+.3f}] p={p:.3g}"
         print(line)
