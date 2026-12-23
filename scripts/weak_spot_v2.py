@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from data import load_manifest, read_vd_csv  # noqa: E402
 from edge_numpy import W0, predict  # noqa: E402
-from mec import vd_direction, vd_km  # noqa: E402
+from mec import vd_direction, vd_km, vd_road  # noqa: E402
 from nationwide_eval import JAM_KMH, day_bootstrap, parse_fold, region, time_band, train_fedavg  # noqa: E402
 from weak_spot_fix import cells, load_fold, local_finetune, select_mask  # noqa: E402
 
@@ -51,12 +51,12 @@ STEP = np.timedelta64(5, "m")
 
 
 def neighbors(vdids: list[str]) -> list[tuple[int | None, int | None]]:
-    """每台 VD 同方向最近的（下游, 上游）索引；北向車往里程小的方向開。"""
+    """每台 VD 同一條國道、同方向最近的（下游, 上游）索引；北向車往里程小的方向開。"""
     out = []
     for i, v in enumerate(vdids):
         ahead = -1 if vd_direction(v) == "N" else 1
         gap = [(ahead * (vd_km(u) - vd_km(v)), j) for j, u in enumerate(vdids)
-               if j != i and vd_direction(u) == vd_direction(v)]
+               if j != i and (vd_road(u), vd_direction(u)) == (vd_road(v), vd_direction(v))]
         down = min((g for g in gap if g[0] > 0), default=(None, None))[1]
         up = max((g for g in gap if g[0] < 0), default=(None, None))[1]
         out.append((down, up))

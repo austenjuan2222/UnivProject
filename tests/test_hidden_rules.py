@@ -7,6 +7,7 @@
 import datetime as dt
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -97,20 +98,62 @@ def test_holds_B1_one_record_touches_13_windows_without_gaps():
     assert max(_windows_changed(s, i) for i in range(20, 180)) == 13
 
 
-@broken
-def test_broken_B1_one_record_touches_at_most_13_windows():
-    """規則（README 第 4 節寫明的上限）：一筆原始紀錄最多出現在 13 個樣本。
-    反例：它兩側各缺 3 筆時，內插把它帶進 6 個補出來的值，影響 19 個樣本。"""
+def _most_windows(lag_day: bool) -> int:
+    """一筆紀錄兩側缺口長度 0～5 的所有組合（≤3 才會補），取影響樣本數的最大值。"""
+    from data import split_series
+    from vd_preprocess import fill_short_gaps
+    base = np.random.default_rng(0).uniform(40, 100, 700)
+    worst = 0
+    for left in range(6):
+        for right in range(6):
+            s = base.copy()
+            s[320 - left:320] = s[321:321 + right] = np.nan
+            t = s.copy()
+            t[320] += 7
+            a, b = (split_series(fill_short_gaps(pd.Series(x), 3).to_numpy(), train_frac=0.95, lag_day=lag_day) for x in (s, t))
+            raw = [np.c_[d["X_train"], d["y_train"]] * d["std"] + d["mean"] for d in (a, b)]   # 還原，不看標準化的影響
+            worst = max(worst, int((np.abs(raw[0] - raw[1]) > 1e-3).any(1).sum()))
+    return worst
+
+
+def test_holds_B1_one_record_touches_at_most_19_windows():
+    """規則（README 第 4 節，2026-12-23 更正）：有補值時最多 19 個樣本，開 lag-day 時 26 個。原本寫 13 個，不成立。"""
     s = np.random.default_rng(0).uniform(40, 100, 200)
     s[97:100] = s[101:104] = np.nan
-    assert _windows_changed(s, 100) <= 13
+    assert _windows_changed(s, 100) == 19
+    assert (_most_windows(False), _most_windows(True)) == (19, 26)
 
 
-@broken
-def test_broken_B2_client_level_epsilon_survives_server_side_filters():
-    """規則：client-level DP 開著時，多一台 VD 最多讓平均移動 C／n（雜訊就是照這個量加的）。
-    反例：同時開 validation-dir 檢查。多一台 VD 會移動「中位數＋3×MAD」門檻，連帶讓別台被拒絕，平均移動 C／2。
-    server_app 只在 aggregator 不是 fedavg 時取消 ε，這個組合照樣印出 ε。"""
+FILTERS = {"validation-dir": "ref", "collusion-filter": True, "norm-cap": 1.0, "aggregator": "median"}
+
+
+@pytest.mark.parametrize("extra", [{}, *({k: v} for k, v in FILTERS.items())], ids=["none", *FILTERS])
+def test_holds_B2_server_reports_client_epsilon_only_when_it_holds(monkeypatch, tmp_path, extra):
+    """規則：會讓一台 VD 影響別台更新的設定開著時，伺服器不回報 client-level ε。真的跑 server_app.main，攔下寫進 meta 的內容。"""
+    import server_app as sa
+    from types import SimpleNamespace
+    got = {}
+
+    class Stop(Exception):
+        pass
+
+    def logger(run_dir, cfg, extra, **k):
+        got.update(extra["client_level_dp"])
+        raise Stop
+    monkeypatch.setattr(sa, "RunLogger", logger)
+    monkeypatch.setattr(sa, "_manifest", lambda d: {})
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["flwr"]["app"]["config"]
+    cfg |= {"results-dir": str(tmp_path), "client-dp-noise": 1.0, **extra}
+    with pytest.raises(Stop):
+        getattr(sa.main, "__wrapped__", sa.main)(None, SimpleNamespace(run_config=cfg, run_id=1))
+    assert (got["epsilon"] is None) == bool(extra)
+    assert ("不成立" in got.get("epsilon_note", "")) == bool(extra)
+
+
+@pytest.mark.parametrize("guard_cfg", ["validation", "norm-cap"])
+def test_holds_B2_the_filters_really_break_the_sensitivity(guard_cfg):
+    """為什麼要取消：多一台 VD 最多該讓平均移動 C／n，但它會移動門檻或中位數，連帶改變別台的份量，移動量超過 C／n。
+    collusion-filter 同樣看別台決定去留，但沒有做反例，保守取消。"""
     from flwr.app import Array, ArrayRecord, ConfigRecord, Message, MetricRecord, RecordDict
     from flwr.serverapp.strategy import DifferentialPrivacyServerSideFixedClipping, FedAvg
     from guard import GuardedStrategy, ValidationFilter
@@ -119,7 +162,9 @@ def test_broken_B2_client_level_epsilon_survives_server_side_filters():
         n = len(updates)
         dp = DifferentialPrivacyServerSideFixedClipping(
             FedAvg(weighted_by_key="unit-weight"), noise_multiplier=1e-9, clipping_norm=1.0, num_sampled_clients=n)
-        g = GuardedStrategy(dp, None, None, validation_filter=ValidationFilter(lambda a: float(abs(a["w"][0]))))
+        kw = ({"validation_filter": ValidationFilter(lambda a: float(abs(a["w"][0])))} if guard_cfg == "validation"
+              else {"norm_cap": 1.0})
+        g = GuardedStrategy(dp, None, None, **kw)
 
         class Grid:
             def get_node_ids(self):
@@ -130,9 +175,12 @@ def test_broken_B2_client_level_epsilon_survives_server_side_filters():
             "metrics": MetricRecord({"partition-id": i, "num-examples": 10, "unit-weight": 1, "train-loss": 0.1})}),
             reply_to=Message(content=RecordDict(), dst_node_id=i + 1, message_type="train")) for i, u in enumerate(updates)]
         return g.aggregate_train(1, msgs)[0]["w"].numpy()
-    base = [(1.0, 0.0)] * 4 + [(0.0, 0.01)] * 4             # 長度都 ≤ C = 1
-    moved = np.linalg.norm(average(base + [(0.0, 0.01)]) - average(base))
-    assert moved <= 1.0 / len(base) + 1e-3, moved
+    if guard_cfg == "validation":
+        base, new = [(1.0, 0.0)] * 4 + [(0.0, 0.01)] * 4, (0.0, 0.01)      # 長度都 ≤ C = 1
+    else:
+        base, new = [(1.0, 0.0)] * 5 + [(0.01, 0.0)] * 4, (0.01, 0.0)      # 多一台短的，中位數從 1 掉到約 0.5
+    moved = np.linalg.norm(average(base + [new]) - average(base))
+    assert moved > 1.0 / len(base) + 0.05, moved
 
 
 @broken
@@ -319,21 +367,20 @@ def test_holds_D5_all_vds_split_at_the_same_moment(tmp_path):
 
 # ---------- E. 路段與方向 ----------
 
-@broken
-def test_broken_E1_neighbours_are_on_the_same_road():
-    """規則：同方向、里程最近的就是上下游。反例：資料同時有國道 1 號和 3 號時，會選到另一條國道的 VD。"""
+def test_holds_E1_neighbours_are_on_the_same_road():
+    """規則：同方向、里程最近的就是上下游。2026-12-23 前會選到另一條國道的 VD，已修。"""
     from weak_spot_v2 import neighbors
     ids = ["VD-N1-S-50.000-M-LOOP", "VD-N3-S-50.500-M-LOOP", "VD-N1-S-52.000-M-LOOP"]
     down, _ = neighbors(ids)[0]
-    assert ids[down].startswith("VD-N1-")
+    assert ids[down] == "VD-N1-S-52.000-M-LOOP"
 
 
-@broken
-def test_broken_E2_mec_groups_do_not_mix_roads():
-    """規則：MEC 分組裡都是沿線相鄰的 VD。反例同上：size:2 把國道 1 號和 3 號里程接近的分在一起。"""
+def test_holds_E2_mec_groups_do_not_mix_roads():
+    """規則：MEC 分組裡都是沿線相鄰的 VD。2026-12-23 前 size:2 會把國道 1 號和 3 號混在一起，已修。"""
     from mec import assign_mec
     ids = ["VD-N1-S-50.000-M-LOOP", "VD-N3-S-50.500-M-LOOP", "VD-N1-S-52.000-M-LOOP", "VD-N3-S-52.500-M-LOOP"]
-    assert all(len({ids[i][:6] for i in g}) == 1 for g in assign_mec(ids, "size:2"))
+    assert all(len({ids[i][:6] for i in g}) == 1 for mode in ("size:2", "size:3", "direction") for g in assign_mec(ids, mode))
+    assert sorted(i for g in assign_mec(ids, "size:3") for i in g) == [0, 1, 2, 3]
 
 
 @broken
