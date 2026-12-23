@@ -11,10 +11,11 @@ python scripts/quick_ablation.py --data-dir data/processed --name mia --mia     
 python scripts/quick_ablation.py --data-dir data/processed --name cen --mode central # 對照：資料集中訓練
 python scripts/quick_ablation.py --data-dir data/processed --name loc --mode local   # 對照：各 VD 各自訓練
 """
-import argparse, copy, json, sys, warnings, math
+import copy, json, sys, warnings, math
 from pathlib import Path
 import numpy as np, pandas as pd, torch, torch.nn as nn
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
+from evalkit import add_options, parser  # noqa: E402
 from task import set_seed, make_loader, LOSSES, unwrap  # noqa: E402
 from privacy import compute_epsilon  # noqa: E402
 from data import calendar_features  # noqa: E402
@@ -122,42 +123,69 @@ def ev(model, d):
     nv = ((X[:, d["last"]] - y) * d["std"]).abs()
     return e.sum().item(), nv.sum().item(), (((p - y) * d["std"]) ** 2).sum().item(), len(y)
 
+def local_train(a, model, d, seed, epochs, lr, sigma, momentum=0.0, wd=0.0, mu=0.0):
+    """在一台 VD 的資料上就地訓練；回傳（模型, (σ, 取樣率, 步數)），沒開 DP（σ < 0）時第二項是 None。"""
+    start = {k: v.clone() for k, v in model.state_dict().items()} if mu > 0 else None  # FedProx：別離全域模型太遠
+    opt = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=lr, momentum=momentum, weight_decay=wd)
+    ld, steps, q = make_loader(d["Xtr"], d["ytr"], a.bs, True, seed), 0, None
+    if sigma >= 0:
+        from opacus import PrivacyEngine
+        model, opt, ld = PrivacyEngine(accountant="rdp").make_private(
+            module=model, optimizer=opt, data_loader=ld, noise_multiplier=sigma, max_grad_norm=a.clip, poisson_sampling=True)
+        q = float(ld.sample_rate)
+    for _ in range(epochs):
+        for X, y in ld:
+            opt.zero_grad()
+            l = LOSSES[a.loss](model(X), y) if len(X) else model(X).sum() * 0
+            if mu > 0 and len(X):
+                l = l + mu / 2 * sum(((p - start[k]) ** 2).sum() for k, p in unwrap(model).named_parameters())
+            l.backward(); opt.step(); steps += 1
+    return unwrap(model), (sigma, q, steps) if sigma >= 0 else None
+
+
+class Blend(nn.Module):
+    """後處理：預測 = α·微調模型 + (1-α)·全域模型（不碰資料，不多花 ε）。"""
+    def __init__(s, tuned, base, alpha):
+        super().__init__(); s.tuned, s.base, s.alpha = tuned, base, alpha
+    def forward(s, x): return s.alpha * s.tuned(x) + (1 - s.alpha) * s.base(x)
+
+
+@torch.no_grad()
+def membership_inference(g, data, seed):
+    """成員推論攻擊：用每筆的誤差猜它有沒有參與訓練，AUC 0.5 表示猜不出來。"""
+    from scipy.stats import rankdata
+    g.eval(); rng, scores, member = np.random.default_rng(seed), [], []
+    sq = lambda X, y: ((g(torch.from_numpy(X)) - torch.from_numpy(y)) ** 2).numpy()  # noqa: E731
+    for d in data:
+        k = len(d["ynon"]); idx = rng.choice(len(d["ytr"]), k, replace=False)
+        scores += [-sq(d["Xtr"][idx], d["ytr"][idx]), -sq(d["Xnon"], d["ynon"])]; member += [1] * k + [0] * k
+    member, rank = np.array(member), rankdata(np.concatenate(scores))
+    n1 = member.sum(); n0 = len(member) - n1
+    mae = lambda X, y: float(np.mean([ev(g, dict(d, Xte=d[X], yte=d[y]))[0] / len(d[y]) for d in data]))  # noqa: E731
+    return dict(auc=float((rank[member == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)),
+                train_mae=mae("Xtr", "ytr"), non_mae=mae("Xnon", "ynon"))
+
+
+def result(tot, eps, per, mia=None):
+    return dict(mae=tot[0] / tot[3], naive=tot[1] / tot[3], rmse=math.sqrt(tot[2] / tot[3]), eps=eps, per=per, mia=mia,
+                tot=tot.tolist())
+
+
 def run(a, seed, data, train=None):
     """train：參與訓練的資料（預設＝data，即聯邦式每台 VD 一個 client）；評估一律逐台 VD 用 data。"""
     train = data if train is None else train
     set_seed(seed); g = build(a); hist = {i: [] for i in range(len(train))}; tail = []
+    W = np.array([len(d["ytr"]) for d in train]) / sum(len(d["ytr"]) for d in train)
     for rnd in range(1, a.rounds + 1):
         lr = a.lr if not a.cosine else a.lr * 0.5 * (1 + math.cos(math.pi * (rnd - 1) / a.rounds))
-        states, ws = [], []
-        gstate = copy.deepcopy(g.state_dict())
+        states = []
         for i, d in enumerate(train):
-            set_seed(seed + 1000 * i + rnd)
-            m = copy.deepcopy(g).train()
-            opt = torch.optim.SGD(m.parameters(), lr=lr, momentum=a.momentum, weight_decay=a.wd)
-            ld = make_loader(d["Xtr"], d["ytr"], a.bs, True, seed + 1000 * i + rnd)
-            if a.sigma >= 0:
-                from opacus import PrivacyEngine
-                pe = PrivacyEngine(accountant="rdp")
-                m, opt, ld = pe.make_private(module=m, optimizer=opt, data_loader=ld,
-                                             noise_multiplier=a.sigma, max_grad_norm=a.clip, poisson_sampling=True)
-                q = float(ld.sample_rate)
-            lf = LOSSES[a.loss]; steps = 0
-            for _ in range(a.epochs):
-                for X, y in ld:
-                    opt.zero_grad()
-                    if len(X) == 0: l = m(X).sum() * 0
-                    else:
-                        l = lf(m(X), y)
-                        if a.mu > 0:
-                            l = l + a.mu / 2 * sum(((p - gstate[k.replace("_module.", "")]) ** 2).sum()
-                                                   for k, p in m.named_parameters())
-                    l.backward(); opt.step(); steps += 1
-            if a.sigma >= 0: hist[i].append((a.sigma, q, steps))
-            states.append(unwrap(m).state_dict()); ws.append(len(d["ytr"]))
-        W = np.array(ws) / sum(ws)
+            s = seed + 1000 * i + rnd
+            set_seed(s)
+            m, h = local_train(a, copy.deepcopy(g).train(), d, s, a.epochs, lr, a.sigma, a.momentum, a.wd, a.mu)
+            states.append(m.state_dict()); hist[i].append(h)
         g.load_state_dict({k: sum(w * s[k] for w, s in zip(W, states)) for k in states[0]})
-        if a.avg_last > 1:
-            tail = (tail + [copy.deepcopy(g.state_dict())])[-a.avg_last:]
+        tail = (tail + [copy.deepcopy(g.state_dict())])[-max(a.avg_last, 1):]
     if a.avg_last > 1:
         # 後處理：最後幾輪全域模型取平均（不碰資料，不花隱私預算）
         g.load_state_dict({k: sum(t[k] for t in tail) / len(tail) for k in tail[0]})
@@ -166,57 +194,21 @@ def run(a, seed, data, train=None):
         m = g
         if a.finetune > 0:
             # 個人化：拿最終全域模型在本地再訓練 finetune 個 epoch（同樣 DP），只在本地使用
-            set_seed(seed + 1000 * i + 999)
+            s = seed + 1000 * i + 999
+            set_seed(s)
             m = copy.deepcopy(g).train()
             if a.ft_head:
                 # 只微調最後一層：要加噪的參數少，雜訊對每個參數的相對影響較小
                 for k, prm in m.named_parameters():
                     prm.requires_grad = k.startswith(f"net.{len(m.net) - 1}.")
-            opt = torch.optim.SGD([q for q in m.parameters() if q.requires_grad], lr=a.ft_lr or a.lr)
-            ld = make_loader(d["Xtr"], d["ytr"], a.bs, True, seed + 1000 * i + 999)
-            if a.sigma >= 0:
-                from opacus import PrivacyEngine
-                fs = a.ft_sigma if a.ft_sigma > 0 else a.sigma
-                m, opt, ld = PrivacyEngine(accountant="rdp").make_private(
-                    module=m, optimizer=opt, data_loader=ld, noise_multiplier=fs,
-                    max_grad_norm=a.clip, poisson_sampling=True)
-                q = float(ld.sample_rate)
-            steps = 0
-            for _ in range(a.finetune):
-                for X, y in ld:
-                    opt.zero_grad()
-                    l = m(X).sum() * 0 if len(X) == 0 else LOSSES[a.loss](m(X), y)
-                    l.backward(); opt.step(); steps += 1
-            if a.sigma >= 0: hist[i].append((fs, q, steps))
-            m = unwrap(m)
+            m, h = local_train(a, m, d, s, a.finetune, a.ft_lr or a.lr,
+                               a.ft_sigma if a.sigma >= 0 and a.ft_sigma > 0 else a.sigma)
+            hist[i].append(h)
             if a.ft_blend < 1:
-                # 後處理：預測 = α·微調模型 + (1-α)·全域模型（不碰資料，不多花 ε）
-                fm, gm, al = m, copy.deepcopy(g), a.ft_blend
-                class Blend(nn.Module):
-                    def forward(s, x): return al * fm(x) + (1 - al) * gm(x)
-                m = Blend()
+                m = Blend(m, copy.deepcopy(g), a.ft_blend)
         r = ev(m, d); tot += r; per.append(r[0] / r[3])
-    mia = None
-    if "Xnon" in data[0]:
-        def roc_auc_score(y, sc):
-            from scipy.stats import rankdata
-            y, r = np.array(y), rankdata(sc); n1 = y.sum(); n0 = len(y) - n1
-            return (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
-        g.eval(); L, Y = [], []
-        rng = np.random.default_rng(seed)
-        with torch.no_grad():
-            for d in data:
-                k = len(d["ynon"]); idx = rng.choice(len(d["ytr"]), k, replace=False)
-                lm = ((g(torch.from_numpy(d["Xtr"][idx])) - torch.from_numpy(d["ytr"][idx])) ** 2).numpy()
-                ln = ((g(torch.from_numpy(d["Xnon"])) - torch.from_numpy(d["ynon"])) ** 2).numpy()
-                L += list(-lm) + list(-ln); Y += [1] * k + [0] * k
-        auc = roc_auc_score(Y, L)
-        tr_mae = np.mean([ev(g, dict(d, Xte=d["Xtr"], yte=d["ytr"]))[0] / len(d["ytr"]) for d in data])
-        non_mae = np.mean([ev(g, dict(d, Xte=d["Xnon"], yte=d["ynon"]))[0] / len(d["ynon"]) for d in data])
-        mia = dict(auc=float(auc), train_mae=float(tr_mae), non_mae=float(non_mae))
-    eps = compute_epsilon(hist[0], 1e-5) if a.sigma > 0 else float("inf")
-    return dict(mae=tot[0] / tot[3], naive=tot[1] / tot[3], rmse=math.sqrt(tot[2] / tot[3]), eps=eps, per=per, mia=mia,
-                tot=tot.tolist())
+    return result(tot, compute_epsilon(hist[0], 1e-5) if a.sigma > 0 else float("inf"), per,
+                  membership_inference(g, data, seed) if "Xnon" in data[0] else None)
 
 
 def run_mode(a, seed, data):
@@ -227,31 +219,17 @@ def run_mode(a, seed, data):
         return run(a, seed, data, train=[pooled])
     if a.mode == "local":
         rs = [run(a, seed, [d]) for d in data]
-        tot = np.sum([r["tot"] for r in rs], 0)
-        return dict(mae=tot[0] / tot[3], naive=tot[1] / tot[3], rmse=math.sqrt(tot[2] / tot[3]),
-                    eps=max(r["eps"] for r in rs), per=[r["per"][0] for r in rs], mia=None, tot=tot.tolist())
+        return result(np.sum([r["tot"] for r in rs], 0), max(r["eps"] for r in rs), [r["per"][0] for r in rs])
     return run(a, seed, data)
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parser(__doc__)
     p.add_argument("--name", required=True)
     p.add_argument("--data-dir", default="data/processed")
     p.add_argument("--out", default="results/quick_ablation.jsonl", help="結果逐行附加到這個 JSONL")
     p.add_argument("--sigma", type=float, default=1.1, help="<0 = 無 DP；0 = 只裁剪不加噪")
-    p.add_argument("--clip", type=float, default=1.0)
-    p.add_argument("--lr", type=float, default=0.2)
-    p.add_argument("--rounds", type=int, default=20)
-    p.add_argument("--epochs", type=int, default=1)
-    p.add_argument("--bs", type=int, default=64)
-    p.add_argument("--lookback", type=int, default=12)
-    p.add_argument("--horizon", type=int, default=1)
-    p.add_argument("--hidden", type=int, default=32)
-    p.add_argument("--depth", type=int, default=2)
-    p.add_argument("--model", default="mlp")
-    p.add_argument("--loss", default="mse")
-    p.add_argument("--mu", type=float, default=0.0)
-    p.add_argument("--momentum", type=float, default=0.0)
-    p.add_argument("--wd", type=float, default=0.0, help="聯邦訓練的 weight decay")
+    add_options(p, {"wd": "聯邦訓練的 weight decay"}, clip=1.0, lr=0.2, rounds=20, epochs=1, bs=64, lookback=12, horizon=1,
+                hidden=32, depth=2, model="mlp", loss="mse", mu=0.0, momentum=0.0, wd=0.0, nfolds=5)
     p.add_argument("--cosine", action="store_true")
     p.add_argument("--neigh", default="", choices=["", "down", "up", "both"])
     p.add_argument("--cal", default="", help="日曆特徵：tod（時段 sin/cos）、dow（週末），逗號分隔")
@@ -259,7 +237,6 @@ def main(argv=None):
     p.add_argument("--lag-day", type=int, default=0, choices=[0, 1], help="1 = 加入昨天同一時刻的車速")
     p.add_argument("--avg-last", type=int, default=0, help="最後 k 輪全域模型取平均（後處理）")
     p.add_argument("--fold", type=int, default=-1, help="區塊交叉驗證：第幾塊當測試（0..nfolds-1）；-1 = 原本的前 80%%/後 20%%")
-    p.add_argument("--nfolds", type=int, default=5)
     p.add_argument("--mia", action="store_true")
     p.add_argument("--val", action="store_true", help="只用訓練期間，後 20%% 當驗證集（調參時不看測試集）")
     p.add_argument("--finetune", type=int, default=0, help="最終模型在各 client 本地再訓練幾個 epoch（個人化）")

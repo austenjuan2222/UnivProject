@@ -14,7 +14,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,34 +49,26 @@ def main(argv=None) -> int:
     p.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     a = p.parse_args(argv)
 
-    sys.path.insert(0, str(ROOT))
+    sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
     import numpy as np
     import torch
 
-    from data import load_client_arrays, n_calendar
-    from task import TrafficModel, evaluate, make_loader, set_seed, unwrap
+    from client_app import _new_model
+    from edge_footprint import torch_rounds, vd_setup
+    from task import evaluate, set_seed
 
     torch.set_num_threads(1)
-    rc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["flwr"]["app"]["config"]
-    n = len(json.loads((Path(a.data_dir) / "manifest.json").read_text(encoding="utf-8"))["clients"])
-    d = load_client_arrays(a.data_dir, a.pid, n, int(rc["lookback"]), float(rc.get("train-frac", 0.8)),
-                           int(rc.get("horizon", 1)), str(rc.get("calendar", "")), bool(rc.get("lag-day", False)))
-    c = {"epochs": int(rc["local-epochs"]), "batch_size": int(rc["batch-size"]), "lr": float(rc["learning-rate"]),
-         "sigma": float(rc["noise-multiplier"]), "clip": float(rc["max-grad-norm"]), "rounds": a.rounds}
-    assert bool(rc.get("residual", False)), "edge_numpy 只實作 residual=true（目前預設）"
-
-    def new_model():
-        return TrafficModel(int(rc["lookback"]), int(rc["hidden-size"]), True,
-                            n_calendar(str(rc.get("calendar", ""))) + int(bool(rc.get("lag-day", False))))
+    cfg, d = vd_setup(a.data_dir, a.pid, a.rounds)
+    c = {k: cfg[k] for k in ("epochs", "batch_size", "lr", "sigma", "clip", "rounds")}
+    assert cfg["residual"], "edge_numpy 只實作 residual=true（目前預設）"
 
     print(f"VD {a.pid}：訓練 {len(d['y_train'])} 筆，每輪 {c['epochs']} epoch，{a.rounds} 輪，只在本地訓練（不聯邦）")
     print("| seed | numpy：Python 本身 | 載入 numpy 後 | 峰值 | 每輪中位數 | 本地測試 MAE | PyTorch＋Opacus MAE |")
     print("|---|---|---|---|---|---|---|")
-    from client_app import _dp_train
     with tempfile.TemporaryDirectory() as tmp:
         for seed in a.seeds:
             set_seed(seed)
-            init = new_model().state_dict()
+            init = _new_model(cfg).state_dict()
             f = Path(tmp) / f"vd{seed}.npz"
             np.savez(f, X_train=d["X_train"], y_train=d["y_train"], X_test=d["X_test"], y_test=d["y_test"],
                      std=np.float32(d["std"]), **{f"p:{k}": v.numpy() for k, v in init.items()})
@@ -85,17 +76,9 @@ def main(argv=None) -> int:
                                  capture_output=True, text=True, check=True)
             r = json.loads(out.stdout.strip().splitlines()[-1])
             # 對照：同樣起點、同樣設定，用 client_app 的 PyTorch＋Opacus DP-SGD
-            state, prev = init, None
-            cfg = {"sigma": c["sigma"], "clip": c["clip"], "delta": float(rc["target-delta"]), "loss": "mse"}
-            for rnd in range(1, a.rounds + 1):
-                set_seed(seed * 1000 + rnd)
-                m = new_model()
-                m.load_state_dict(state)
-                opt = torch.optim.SGD(m.parameters(), lr=c["lr"])
-                loader = make_loader(d["X_train"], d["y_train"], c["batch_size"], shuffle=True, seed=seed * 1000 + rnd)
-                m, _, prev, _, _, _ = _dp_train(m, opt, loader, cfg, prev, c["epochs"])
-                state = unwrap(m).state_dict()
-            m = new_model()
+            for _, state, _ in torch_rounds(cfg, d, init, a.rounds, seed * 1000, seed * 1000):
+                pass
+            m = _new_model(cfg)
             m.load_state_dict(state)
             t = evaluate(m, d["X_test"], d["y_test"], d["mean"], d["std"])["mae_kmh"]
             mb = 2 ** 20

@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 import tomllib
@@ -61,6 +60,37 @@ def crypto_costs(arrays: dict, peers: int, reps: int = 200) -> dict:
     }
 
 
+def vd_setup(data_dir: str, pid: int, rounds: int) -> tuple[dict, dict]:
+    """（client_app 的設定, 這台 VD 的資料）：設定取自 pyproject.toml，和 Flower 執行時一樣。"""
+    from client_app import _cfg
+    from data import load_client_arrays, load_manifest
+
+    rc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["flwr"]["app"]["config"]
+    cfg = _cfg(SimpleNamespace(run_config={**rc, "data-dir": data_dir, "num-server-rounds": rounds}))
+    return cfg, load_client_arrays(cfg["data_dir"], pid, len(load_manifest(data_dir)["clients"]), cfg["lookback"],
+                                   cfg["train_frac"], cfg["horizon"], cfg["calendar"], cfg["lag_day"])
+
+
+def torch_rounds(cfg: dict, d: dict, state: dict, rounds: int, seed: int, loader_seed: int):
+    """用 client_app 的 PyTorch＋Opacus DP-SGD 在本地連續訓練；每輪產生（秒數, 參數, 累計 ε）。"""
+    import torch
+
+    from client_app import _dp_train, _new_model
+    from task import make_loader, set_seed, unwrap
+
+    prev = None
+    for rnd in range(1, rounds + 1):
+        set_seed(seed + rnd)
+        model = _new_model(cfg)  # 和 client_app 一樣：每輪收到全域模型後重建
+        model.load_state_dict(state)
+        opt = torch.optim.SGD(model.parameters(), lr=cfg["lr"])
+        loader = make_loader(d["X_train"], d["y_train"], cfg["batch_size"], shuffle=True, seed=loader_seed + rnd)
+        t0 = time.perf_counter()
+        m, _, prev, eps, _, _ = _dp_train(model, opt, loader, cfg, prev, cfg["epochs"])
+        seconds, state = time.perf_counter() - t0, unwrap(m).state_dict()
+        yield seconds, state, eps
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir", required=True)
@@ -74,36 +104,18 @@ def main(argv=None) -> int:
     import torch  # noqa: E402  先量 Python 本身，再量載入 PyTorch／Opacus 後
     import opacus  # noqa: F401,E402
 
-    from client_app import _cfg, _dp_train  # noqa: E402
-    from data import load_client_arrays, n_calendar  # noqa: E402
-    from task import TrafficModel, make_loader, set_seed, unwrap  # noqa: E402
+    from client_app import _new_model  # noqa: E402
 
     torch.set_num_threads(1)  # 路邊設備通常只有一兩個核心
     libs = proc.memory_info().rss
-    rc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["flwr"]["app"]["config"]
-    manifest_n = len(json.loads((Path(a.data_dir) / "manifest.json").read_text(encoding="utf-8"))["clients"])
-    rc.update({"data-dir": a.data_dir, "num-server-rounds": a.rounds})
-    cfg = _cfg(SimpleNamespace(run_config=rc))
-    d = load_client_arrays(cfg["data_dir"], a.pid, manifest_n, cfg["lookback"], cfg["train_frac"],
-                           cfg["horizon"], cfg["calendar"], cfg["lag_day"])
+    cfg, d = vd_setup(a.data_dir, a.pid, a.rounds)
     data_mb = sum(v.nbytes for v in d.values() if hasattr(v, "nbytes")) / 2**20
-    def new_model():
-        return TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"],
-                            n_calendar(cfg["calendar"]) + int(cfg["lag_day"]))
-    state = new_model().state_dict()
+    state = _new_model(cfg).state_dict()
     n_params = sum(t.numel() for t in state.values())
 
-    peak, times, prev = proc.memory_info().rss, [], None
-    for rnd in range(1, a.rounds + 1):
-        set_seed(cfg["seed"] + rnd)
-        model = new_model()  # 和 client_app 一樣：每輪收到全域模型後重建
-        model.load_state_dict(state)
-        opt = torch.optim.SGD(model.parameters(), lr=cfg["lr"])
-        loader = make_loader(d["X_train"], d["y_train"], cfg["batch_size"], shuffle=True, seed=rnd)
-        t0 = time.perf_counter()
-        m, _, prev, eps, steps, _ = _dp_train(model, opt, loader, cfg, prev, cfg["epochs"])
-        times.append(time.perf_counter() - t0)
-        state = unwrap(m).state_dict()
+    peak, times = proc.memory_info().rss, []
+    for seconds, state, eps in torch_rounds(cfg, d, state, a.rounds, cfg["seed"], 0):
+        times.append(seconds)
         peak = max(peak, proc.memory_info().rss)
 
     print(f"VD {a.pid}：訓練樣本 {len(d['y_train'])}、模型參數 {n_params}（{n_params * 4 / 1024:.1f} KB）、"

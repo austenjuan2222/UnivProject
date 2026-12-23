@@ -127,6 +127,10 @@ def main(argv=None) -> int:
                PATH=str(exe) + os.pathsep + os.environ.get("PATH", ""))
     procs, logs = [], []
 
+    def flwr(*args) -> subprocess.CompletedProcess:
+        return subprocess.run([str(exe / "flwr"), *args], env=env, cwd=ROOT, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+
     def start(cmd, name, own_home=False):
         f = (out / f"{name}.log").open("w", encoding="utf-8")
         logs.append(f)
@@ -145,12 +149,10 @@ def main(argv=None) -> int:
                "--enable-supernode-auth"], "superlink")
         wait_port(FLEET)
         wait_port(CONTROL)
-        flwr = str(exe / "flwr")
         node_ids = {}
         for i in range(a.num_vds):
             priv, pub = make_node_key(tls_dir, f"vd-{i}")
-            reg = subprocess.run([flwr, "supernode", "register", str(pub), "tls", "--format", "json"], env=env, cwd=ROOT,
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
+            reg = flwr("supernode", "register", str(pub), "tls", "--format", "json")
             if reg.returncode:
                 raise SystemExit(f"註冊 vd-{i} 失敗：{reg.stdout}{reg.stderr}")
             node_ids[i] = node_id_of(reg.stdout)
@@ -160,8 +162,7 @@ def main(argv=None) -> int:
                f"data-dir='{Path(a.data_dir).resolve().as_posix()}' results-dir='{out.as_posix()}' "
                "run-name='tls_auth'")
         t0 = time.time()
-        r = subprocess.run([flwr, "run", str(ROOT), "tls", "--run-config", cfg, "--stream"],
-                           env=env, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        r = flwr("run", str(ROOT), "tls", "--run-config", cfg, "--stream")
         (out / "run.log").write_text(r.stdout + r.stderr, encoding="utf-8")
         metrics = out / "tls_auth" / "metrics.csv"
         ok = metrics.exists() and len(metrics.read_text(encoding="utf-8").splitlines()) == a.rounds + 1
@@ -171,8 +172,7 @@ def main(argv=None) -> int:
 
         # 冒充測試：沒註冊的金鑰、不用 TLS；撤銷測試：取消 vd-0 的註冊後，用它原本的金鑰重連
         fake_priv, _ = make_node_key(tls_dir, "fake-vd")
-        unreg = subprocess.run([flwr, "supernode", "unregister", str(node_ids[0]), "tls"], env=env, cwd=ROOT,
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+        unreg = flwr("supernode", "unregister", str(node_ids[0]), "tls")
         print(f"撤銷 vd-0（node_id={node_ids[0]}）：exit={unreg.returncode}")
         results = {}
         for name, cmd in {

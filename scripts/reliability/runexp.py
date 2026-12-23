@@ -2,7 +2,7 @@
   set VD_DATA_ROOT=<含 processed_28d 的資料夾>
   在本資料夾內：python runexp.py --tag sg1.1 --sigma 1.1 --seed 1（jobs.txt 為全部 140 組），跑完 python analyze.py
 """
-import sys, json, argparse, time
+import sys, argparse, time
 import numpy as np, torch
 import os; _R = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); sys.path.insert(0, os.path.join(_R, "scripts")); sys.path.insert(0, _R)
 DATA_ROOT = os.environ.get("VD_DATA_ROOT", "/mnt/project-files/real-vd")
