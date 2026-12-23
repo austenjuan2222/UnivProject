@@ -6,20 +6,22 @@
 """
 from __future__ import annotations
 
+import copy
+import hmac
 import json
 import logging
 import time
 import warnings
 
 import numpy as np
-
 import torch
-from flwr.app import Array, ArrayRecord, ConfigRecord, Context, Message, MetricRecord, RecordDict
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+from flwr.app import ArrayRecord, ConfigRecord, Context, Message, MetricRecord, RecordDict
 from flwr.clientapp import ClientApp
 
 from compress import quantize_update
 from data import load_client_arrays, n_calendar
-from guard import AUTH, arrays_of, attach_update_tag, npy_header
+from guard import AUTH, _hex, array_record, arrays_of, attach_update_tag, npy_header
 from secagg import (neighbors, share_holders, share_threshold, consist_mac, consistency_threshold, count_clipped, eph_bytes, ephemeral_key, epub_mac, encrypt_shares, load_agreement_keys, mask_update, open_share, reveal_seeds,
                     seal_seeds, seal_shares, seed_tag, self_seed)
 from security import (adaptive_shrink, drops_out, hide_congestion, is_attacker, load_server_public_key, load_vd_key, load_vd_signing_key, verify_recover,
@@ -84,13 +86,15 @@ def _cfg(context: Context) -> dict:
     }
 
 
+def _new_model(cfg: dict) -> TrafficModel:
+    return TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"], n_calendar(cfg["calendar"]) + int(cfg["lag_day"]))
+
+
 def _check_global_signature(cfg: dict, msg: Message, rnd: int, run: int) -> None:
     """VD 只接受伺服器簽過名的全域模型（避免被騙去載入假的模型更新）。
     先比對名稱、形狀、float32（只看標頭，不讀資料）：超大或多出來的陣列不必先雜湊完才拒絕；
     簽章把浮點數轉成 float32 才雜湊，所以型別要在這裡擋。"""
-    n_extra = n_calendar(cfg["calendar"]) + int(cfg["lag_day"])
-    want = {k: (tuple(v.shape), "float32")
-            for k, v in TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"], n_extra).state_dict().items()}
+    want = {k: (tuple(v.shape), "float32") for k, v in _new_model(cfg).state_dict().items()}
     rec = msg.content["arrays"]
     if {k: (tuple(a.shape), a.dtype) for k, a in rec.items()} != want or not all(
             npy_header(a.data) == (want[k][0], np.dtype("<f4")) for k, a in rec.items()):
@@ -111,8 +115,7 @@ def _client_data(context: Context, cfg: dict):
 
 
 def _model(cfg: dict, msg: Message) -> TrafficModel:
-    n_extra = n_calendar(cfg["calendar"]) + int(cfg["lag_day"])
-    model = TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"], n_extra)
+    model = _new_model(cfg)
     model.load_state_dict(msg.content["arrays"].to_torch_state_dict(), strict=True)
     return model
 
@@ -131,8 +134,7 @@ def _attacker_scorer(context: Context, cfg: dict):
         fed = {x["vdid"] for x in _manifest(cfg["data_dir"]).get("clients", [])}
         # 攻擊者猜伺服器用的是塞車最多的那幾個（attack-ref-offset）；伺服器若用 validation-offset 保密，兩者就不同
         refs = _reference_sets(c, fed, int(c.get("validation-vds", 4)), int(c.get("attack-ref-offset", 0)))
-        n_extra = n_calendar(cfg["calendar"]) + int(cfg["lag_day"])
-        _ATTACKER_SCORERS[key] = jam_scorer(refs, lambda: TrafficModel(cfg["lookback"], cfg["hidden"], cfg["residual"], n_extra))
+        _ATTACKER_SCORERS[key] = jam_scorer(refs, lambda: _new_model(cfg))
     return _ATTACKER_SCORERS[key]
 
 
@@ -181,7 +183,9 @@ def _numpy_dp_train(model, X, y, cfg: dict, prev, pid: int, rnd: int):
 def train_fn(msg: Message, context: Context) -> Message:
     cfg = _cfg(context)
     pid, d = _client_data(context, cfg)
+    n, run = int(context.node_config["num-partitions"]), context.run_id
     rnd = int(msg.content["config"]["server-round"])
+    attacker = is_attacker(pid, n, cfg["attack_clients"], cfg["attack_ids"])
     if cfg["secure_agg"] and cfg["secagg_shamir"]:
         use_advertised_round(context, rnd)
     if drops_out(cfg["seed"], pid, rnd, cfg["dropout_rate"]):
@@ -193,8 +197,7 @@ def train_fn(msg: Message, context: Context) -> Message:
     model = _model(cfg, msg)
     optimizer = torch.optim.SGD(model.parameters(), lr=cfg["lr"])
     y_train = d["y_train"]
-    if cfg["attack_type"] == "hidejam" and is_attacker(pid, int(context.node_config["num-partitions"]),
-                                                       cfg["attack_clients"], cfg["attack_ids"]):
+    if cfg["attack_type"] == "hidejam" and attacker:
         y_train = hide_congestion(y_train, d["mean"], d["std"], shift_kmh=cfg["attack_shift_kmh"],
                                   free_shift_kmh=cfg["attack_free_shift_kmh"])  # 針對性攻擊：用竄改過的標籤訓練
     loader = make_loader(d["X_train"], y_train, cfg["batch_size"], shuffle=True,
@@ -205,20 +208,13 @@ def train_fn(msg: Message, context: Context) -> Message:
     if cfg["attack_adaptive_tol"] > 0:
         metrics["attack-alpha"] = -1.0  # Flower 要求每個回覆的指標鍵相同；-1 表示不是攻擊者
 
-    if cfg["use_dp"] and cfg["edge_runtime"] == "numpy":
-        model, loss, hist, eps, steps, sample_rate = _numpy_dp_train(model, d["X_train"], y_train, cfg,
-                                                                      _dp_history(context), pid, rnd)
+    if cfg["use_dp"]:
+        prev = _dp_history(context)
+        model, loss, hist, metrics["epsilon"], steps, metrics["sample-rate"] = (
+            _numpy_dp_train(model, d["X_train"], y_train, cfg, prev, pid, rnd) if cfg["edge_runtime"] == "numpy"
+            else _dp_train(model, optimizer, loader, cfg, prev, cfg["epochs"]))
         context.state[DP_STATE_KEY] = MetricRecord(hist)
-        metrics["epsilon"] = eps
         metrics["dp-steps"] = int(steps)
-        metrics["sample-rate"] = sample_rate
-    elif cfg["use_dp"]:
-        model, loss, hist, eps, steps, sample_rate = _dp_train(
-            model, optimizer, loader, cfg, _dp_history(context), cfg["epochs"])
-        context.state[DP_STATE_KEY] = MetricRecord(hist)
-        metrics["epsilon"] = eps
-        metrics["dp-steps"] = int(steps)
-        metrics["sample-rate"] = sample_rate
     else:
         loss, steps = train(model, loader, optimizer, cfg["epochs"], loss=cfg["loss"],
                             grad_clip=cfg["nodp_grad_clip"])
@@ -236,28 +232,25 @@ def train_fn(msg: Message, context: Context) -> Message:
     metrics["local-mae-kmh"] = r["mae_kmh"]
     metrics["num-test"] = len(d["y_test"])
     arrays = ArrayRecord(unwrap(model).state_dict())
-    n = int(context.node_config["num-partitions"])
-    if is_attacker(pid, n, cfg["attack_clients"], cfg["attack_ids"]):
+    g = arrays_of(msg.content["arrays"])
+    if attacker:
         # 被入侵的 VD：送出惡意更新（它仍有合法金鑰，所以下面照樣簽章；MAC 擋不住這種攻擊）
-        g = arrays_of(msg.content["arrays"])
         bad = poison_update(g, arrays_of(arrays), cfg["attack_type"], cfg["attack_scale"],
                             # collude：同一輪所有被入侵 VD 共用種子，才會往同一個方向偏移
                             np.random.default_rng([cfg["seed"], rnd] if cfg["attack_type"] == "collude"
                                                   else [cfg["seed"], pid, rnd]))
         if cfg["attack_adaptive_tol"] > 0:
             bad, metrics["attack-alpha"] = adaptive_shrink(g, bad, _attacker_scorer(context, cfg), cfg["attack_adaptive_tol"])
-        arrays = ArrayRecord({k: Array(v) for k, v in bad.items()})
+        arrays = array_record(bad)
     upload_bytes = None
     if cfg["upload_bits"] < 32:
         # 量化更新量再上傳（LPWAN 情境）；伺服器收到的就是還原後的值
-        q, upload_bytes = quantize_update(arrays_of(msg.content["arrays"]), arrays_of(arrays),
-                                          cfg["upload_bits"], np.random.default_rng([cfg["seed"], pid, rnd, 7]))
-        arrays = ArrayRecord({k: Array(v) for k, v in q.items()})
+        q, upload_bytes = quantize_update(g, arrays_of(arrays), cfg["upload_bits"], np.random.default_rng([cfg["seed"], pid, rnd, 7]))
+        arrays = array_record(q)
     if cfg["secure_agg"]:
         # 安全聚合：上傳「樣本數 × 參數 ＋ 成對遮罩」，伺服器只能還原所有 VD 的加總
         priv, pubs = load_agreement_keys(cfg["key_dir"], pid)
         # 上傳相對於（簽過名的）全域模型的差值：數值小，定點數範圍才夠；伺服器還原後加回全域模型
-        g = arrays_of(msg.content["arrays"])
         delta = {k: np.asarray(v, dtype=np.float64) - g[k] for k, v in arrays_of(arrays).items()}
         ring = {"bits": cfg["secagg_bits"], "frac_bits": cfg["secagg_frac_bits"]}
         metrics["secagg-clipped"] = count_clipped(delta, len(d["y_train"]), n, **ring)
@@ -265,22 +258,20 @@ def train_fn(msg: Message, context: Context) -> Message:
         if cfg["secagg_shamir"]:  # 成對遮罩用這輪公告過的臨時金鑰（訓練斷線的 VD 才能由別人的份還原）
             if not cfg["secagg_self_mask"] or "secagg-eph" not in msg.content.keys():
                 raise RuntimeError(f"VD {pid} 第 {rnd} 輪沒收到臨時公鑰，拒絕遮罩")
-            pair["pair_priv"], pair["pair_pubs"] = pair_keys_from_config(priv, pubs, pid, n, rnd, context.run_id,
-                                                                         msg.content["secagg-eph"],
-                                                                         k=cfg["secagg_neighbors"],
-                                                                         min_peers=int(context.node_config.get(
-                                                                             "secagg-min-present", 0)))
+            pair["pair_priv"], pair["pair_pubs"] = pair_keys_from_config(
+                priv, pubs, pid, n, rnd, run, msg.content["secagg-eph"], k=cfg["secagg_neighbors"],
+                min_peers=int(context.node_config.get("secagg-min-present", 0)))
         k = cfg["secagg_neighbors"] if cfg["secagg_shamir"] else 0
         # 秘密分享模式只和這輪公告過（伺服器轉交、驗過）的鄰居遮罩
-        peers = sorted(pair["pair_pubs"]) if pair else neighbors(pid, n, k, rnd, context.run_id)
-        masked = mask_update(delta, len(d["y_train"]), pid, peers, priv, pubs, rnd, context.run_id,
+        peers = sorted(pair["pair_pubs"]) if pair else neighbors(pid, n, k, rnd, run)
+        masked = mask_update(delta, len(d["y_train"]), pid, peers, priv, pubs, rnd, run,
                              self_mask=cfg["secagg_self_mask"], **ring, **pair, num_vd=n)
         claim_mask_round(context, rnd, adv=[int(i) for i in msg.content["secagg-eph"]["present"]] if pair else None)
-        arrays = ArrayRecord({k: Array(v) for k, v in masked.items()})
+        arrays = array_record(masked)
         if cfg["secagg_shamir"]:  # 自我遮罩種子切份、各自加密給持有者，經伺服器轉交
-            b = self_seed(priv, pid, rnd, context.run_id)
-            hold = [j for j in share_holders(pid, n, k, rnd, context.run_id) if j == pid or j in pair["pair_pubs"]]
-            shares = encrypt_shares(b, pid, hold, priv, pubs, rnd, context.run_id,
+            b = self_seed(priv, pid, rnd, run)
+            hold = [j for j in share_holders(pid, n, k, rnd, run) if j == pid or j in pair["pair_pubs"]]
+            shares = encrypt_shares(b, pid, hold, priv, pubs, rnd, run,
                                     t=share_threshold(n, k))
             metrics["secagg-self-tag"] = seed_tag(b)  # HMAC 涵蓋：伺服器還原後拿來比對
         metrics["secagg-num-vd"] = n
@@ -297,7 +288,7 @@ def train_fn(msg: Message, context: Context) -> Message:
         # 不在 HMAC 範圍內：每份都有 AEAD（綁擁有者、持有者、輪次），伺服器和中間人改不了也讀不到
         content["secagg-shares"] = ConfigRecord({str(j): bytes.fromhex(ct) for j, ct in shares.items()})  # 二進位，LPWAN 上省一半
     if cfg["verify_updates"]:
-        attach_update_tag(content, _vd_key(cfg, pid), rnd, pid, context.run_id)
+        attach_update_tag(content, _vd_key(cfg, pid), rnd, pid, run)
     return Message(content=content, reply_to=msg)
 
 
@@ -306,15 +297,9 @@ def _vd_key(cfg, pid):
             else load_vd_key(cfg["key_dir"], pid))  # 只讀自己的金鑰
 
 
-def _hex(x) -> str:
-    return x.hex() if isinstance(x, bytes) else str(x)
-
-
 def pair_keys_from_config(priv, pubs: dict, pid: int, n: int, rnd: int, run: int, rec, k: int = 0,
                           min_peers: int = 0) -> tuple:
     """驗證伺服器轉交的臨時公鑰：每一把都要有擁有者用兩兩長期金鑰做的 MAC，自己那把要是自己的。"""
-    import hmac
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
     eph = ephemeral_key(priv, pid, rnd, run)
     try:
         epubs, macs = [_hex(x) for x in rec["epubs"]], [_hex(x) for x in rec["macs"]]
@@ -365,152 +350,160 @@ def claim_mask_round(context: Context, rnd: int, adv: list | None = None) -> Non
         context.state[SECAGG_STATE_KEY + "-present"] = ConfigRecord({"list": json.dumps(sorted(int(j) for j in adv))})
 
 
+def _state_round(context: Context, key: str, field: str, default: int) -> int:
+    return int(context.state[key][field]) if key in context.state and field in context.state[key] else default
+
+
+def _state_list(context: Context, key: str, default: list) -> list:
+    return json.loads(str(context.state[key]["list"])) if key in context.state else default
+
+
+def _secagg_reply(msg: Message, reply: dict) -> Message:
+    return Message(content=RecordDict({"secagg": ConfigRecord(reply)}), reply_to=msg)
+
+
+def _advertise(msg: Message, context: Context, pid: int, n: int, rnd: int) -> Message:
+    """公告回合（訓練前）：這輪的臨時公鑰＋給每台的 MAC，臨時私鑰切份加密給每台（經伺服器轉交）。"""
+    rc, node, run = context.run_config, context.node_config, context.run_id
+    if not (bool(rc.get("secagg-shamir", False)) and bool(rc.get("secagg-self-mask", True))):
+        # 沒有自我遮罩時交出臨時私鑰的份，伺服器謊稱這台斷線就能解開它的更新
+        raise RuntimeError(f"VD {pid} 沒開秘密分享＋自我遮罩，不公告臨時金鑰")
+    if drops_out(int(rc.get("seed", 0)), pid, rnd + 200_000, float(rc.get("secagg-advertise-dropout", 0.0))):
+        raise RuntimeError(f"VD {pid} 第 {rnd} 輪公告時斷線（模擬）")
+    # 輪次只能連續往前（第一次是 1）：鄰居圖由 (run, 輪次) 決定，伺服器跳輪就能挑一張對它有利的圖
+    # shortcut: 伺服器仍可「只公告不訓練」一輪一輪往前試（每試一次就廢一輪，看得出來）；不鎖「公告過要訓練過」
+    # 是因為斷線的 VD 丟例外時狀態不會存，會被永久鎖住；要擋時改用 VD 共同 commit-reveal 的洗牌種子
+    # 容許連續漏收 2 次公告（網路掉包、公告時斷線）：代價是伺服器每輪最多能在 3 張圖裡挑，而且每跳一輪就廢一輪
+    # shortcut: 連續漏收 3 次以上的 VD 會被鎖到這次執行結束（下次執行狀態重來），這期間它只是不在場
+    last = _state_round(context, ADV_KEY, "round", 0)
+    # 跳過的輪數在滑動視窗內也有上限（本地設定）：不然伺服器可以每輪都在 3 張圖裡挑；
+    # 用視窗而不是整次執行總額，誠實斷線的 VD 漏收的輪次會過期，不會一路累積到被永久鎖住
+    win = int(node.get("secagg-skip-window", 20))
+    skipped = [r for r in [*_state_list(context, SKIP_KEY, []), *range(last + 1, rnd)] if r > rnd - win]
+    if not last < rnd <= last + 3 or len(skipped) > int(node.get("secagg-max-skips", 6)):
+        raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪公告：上次是第 {last} 輪，最近 {win} 輪已跳過 {len(skipped)} 輪")
+    # shortcut: run_id 仍由伺服器決定，可離線試；要更強時改用 VD 共同 commit-reveal 的亂數當洗牌種子
+    priv, pubs = load_agreement_keys(str(rc.get("key-dir", "keys")), pid)
+    eph = ephemeral_key(priv, pid, rnd, run)
+    epub = eph.public_key().public_bytes_raw()
+    k = int(rc.get("secagg-neighbors", 0))
+    floor = int(node.get("secagg-min-neighbors", 0))  # VD 本地設定，伺服器改不了
+    if k and k < floor:
+        raise RuntimeError(f"VD {pid} 拒絕 k={k}：低於本地下限 {floor}")
+    context.state[ADV_KEY] = MetricRecord({"round": rnd})  # 全部檢查過才記錄
+    context.state[SKIP_KEY] = ConfigRecord({"list": json.dumps(skipped)})
+    nb = set(neighbors(pid, n, k, rnd, run))
+    cts = encrypt_shares(eph_bytes(eph), pid, share_holders(pid, n, k, rnd, run), priv, pubs, rnd, run,
+                         t=share_threshold(n, k), kind="eshare")
+    # 二進位傳（LPWAN 上十六進位會多一倍）
+    return _secagg_reply(msg, {
+        "pid": pid, "epub": epub,
+        "epub-macs": [bytes.fromhex(epub_mac(priv, pubs[j], pid, j, rnd, run, epub.hex(), k=k)) if j in nb else b""
+                      for j in range(n)],
+        "eshares": [bytes.fromhex(cts.get(j, "")) for j in range(n)]})
+
+
 @app.query()
 def secagg_recover_fn(msg: Message, context: Context) -> Message:
     """安全聚合斷線復原：交出自己和斷線 VD 之間的成對種子，讓伺服器扣掉那些沒抵銷的遮罩。"""
     pid = int(context.node_config["partition-id"])
     n = int(context.node_config["num-partitions"])
-    q = msg.content["secagg"]
-    rnd, dropped = int(q["round"]), sorted({int(j) for j in (q["dropped"] if "dropped" in q else [])})
-    phase = str(q["phase"]) if "phase" in q else ""
+    q, rc, run = msg.content["secagg"], context.run_config, context.run_id
+    rnd, dropped = int(q["round"]), sorted({int(j) for j in q.get("dropped", [])})
+    phase = str(q.get("phase", ""))
     if phase == "advertise":
-        # 公告回合（訓練前）：這輪的臨時公鑰＋給每台的 MAC，臨時私鑰切份加密給每台（經伺服器轉交）
-        if not (bool(context.run_config.get("secagg-shamir", False))
-                and bool(context.run_config.get("secagg-self-mask", True))):
-            # 沒有自我遮罩時交出臨時私鑰的份，伺服器謊稱這台斷線就能解開它的更新
-            raise RuntimeError(f"VD {pid} 沒開秘密分享＋自我遮罩，不公告臨時金鑰")
-        # 輪次只能連續往前（第一次是 1）：鄰居圖由 (run, 輪次) 決定，伺服器跳輪就能挑一張對它有利的圖
-        # shortcut: 伺服器仍可「只公告不訓練」一輪一輪往前試（每試一次就廢一輪，看得出來）；不鎖「公告過要訓練過」
-        # 是因為斷線的 VD 丟例外時狀態不會存，會被永久鎖住；要擋時改用 VD 共同 commit-reveal 的洗牌種子
-        # 容許連續漏收 2 次公告（網路掉包、公告時斷線）：代價是伺服器每輪最多能在 3 張圖裡挑，而且每跳一輪就廢一輪
-        # shortcut: 連續漏收 3 次以上的 VD 會被鎖到這次執行結束（下次執行狀態重來），這期間它只是不在場
-        if drops_out(int(context.run_config.get("seed", 0)), pid, rnd + 200_000,
-                     float(context.run_config.get("secagg-advertise-dropout", 0.0))):
-            raise RuntimeError(f"VD {pid} 第 {rnd} 輪公告時斷線（模擬）")
-        last = int(context.state[ADV_KEY]["round"]) if ADV_KEY in context.state else 0
-        # 跳過的輪數在滑動視窗內也有上限（本地設定）：不然伺服器可以每輪都在 3 張圖裡挑；
-        # 用視窗而不是整次執行總額，誠實斷線的 VD 漏收的輪次會過期，不會一路累積到被永久鎖住
-        sk = SKIP_KEY in context.state and json.loads(str(context.state[SKIP_KEY]["list"])) or []
-        win = int(context.node_config.get("secagg-skip-window", 20))
-        sk = [r for r in [*sk, *range(last + 1, rnd)] if r > rnd - win]
-        if not last < rnd <= last + 3 or len(sk) > int(context.node_config.get("secagg-max-skips", 6)):
-            raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪公告：上次是第 {last} 輪，最近 {win} 輪已跳過 {len(sk)} 輪")
-        # shortcut: run_id 仍由伺服器決定，可離線試；要更強時改用 VD 共同 commit-reveal 的亂數當洗牌種子
-        priv, pubs = load_agreement_keys(str(context.run_config.get("key-dir", "keys")), pid)
-        eph = ephemeral_key(priv, pid, rnd, context.run_id)
-        epub = eph.public_key().public_bytes_raw().hex()
-        k = int(context.run_config.get("secagg-neighbors", 0))
-        floor = int(context.node_config.get("secagg-min-neighbors", 0))  # VD 本地設定，伺服器改不了
-        if k and k < floor:
-            raise RuntimeError(f"VD {pid} 拒絕 k={k}：低於本地下限 {floor}")
-        context.state[ADV_KEY] = MetricRecord({"round": rnd})  # 全部檢查過才記錄
-        context.state[SKIP_KEY] = ConfigRecord({"list": json.dumps(sk)})
-        nb, hold = set(neighbors(pid, n, k, rnd, context.run_id)), share_holders(pid, n, k, rnd, context.run_id)
-        macs = [epub_mac(priv, pubs[j], pid, j, rnd, context.run_id, epub, k=k) if j in nb else "" for j in range(n)]
-        cts = encrypt_shares(eph_bytes(eph), pid, hold, priv, pubs, rnd, context.run_id, t=share_threshold(n, k),
-                             kind="eshare")
-        # 二進位傳（LPWAN 上十六進位會多一倍）
-        return Message(content=RecordDict({"secagg": ConfigRecord(
-            {"pid": pid, "epub": bytes.fromhex(epub), "epub-macs": [bytes.fromhex(m) for m in macs],
-             "eshares": [bytes.fromhex(cts[j]) if j in cts else b"" for j in range(n)]})}), reply_to=msg)
+        return _advertise(msg, context, pid, n, rnd)
     consist = phase == "consist"
-    seed = int(context.run_config.get("seed", 0))
-    if consist and drops_out(seed, pid, rnd + 300_000, float(context.run_config.get("secagg-consist-dropout", 0.0))):
-        # 模擬：一致性回合沒回的 VD（沒作證，之後復原時也會拒絕交份，等同沉默）
-        raise RuntimeError(f"VD {pid} 第 {rnd} 輪一致性回合斷線（模擬）")
-    if not consist and drops_out(int(context.run_config.get("seed", 0)), pid, rnd + 100_000,
-                 float(context.run_config.get("secagg-recover-dropout", 0.0))):
-        # 模擬：上傳後、復原時才斷線的 VD
-        raise RuntimeError(f"VD {pid} 第 {rnd} 輪復原時斷線（模擬）")
-    st = context.state[SECAGG_STATE_KEY] if SECAGG_STATE_KEY in context.state else None
+    # 模擬斷線：一致性回合沒回的 VD 沒作證，之後復原時也會拒絕交份（等同沉默）；復原回合則是上傳後才斷線
+    offset, option, name = ((300_000, "secagg-consist-dropout", "一致性回合") if consist
+                            else (100_000, "secagg-recover-dropout", "復原時"))
+    if drops_out(int(rc.get("seed", 0)), pid, rnd + offset, float(rc.get(option, 0.0))):
+        raise RuntimeError(f"VD {pid} 第 {rnd} 輪{name}斷線（模擬）")
+    revealed = _state_round(context, SECAGG_STATE_KEY, "revealed-round", -1)
+    attested = _state_round(context, SECAGG_STATE_KEY, "attested-round", -1)
     # 限制惡意伺服器：只回答自己這一輪真的送過遮罩的請求、每輪只回答一次、自己不能在斷線名單裡、
     # 在線 VD 至少 2/3（伺服器不能謊稱大多數 VD 斷線來解開少數幾台的遮罩）
-    if (st is None or int(st["masked-round"]) != rnd or int(st["revealed-round"]) == rnd or pid in dropped
+    if (SECAGG_STATE_KEY not in context.state or _state_round(context, SECAGG_STATE_KEY, "masked-round", -1) != rnd
+            or revealed == rnd or pid in dropped
             or any(not 0 <= j < n for j in dropped) or 3 * (n - len(dropped)) < 2 * n):
         raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪的斷線復原請求")
     # 一律要伺服器簽章（不論 sign-models）：不然中間人可以假稱某台斷線來解開它已送達的遮罩
-    sig = str(q["sig"]) if "sig" in q else ""
-    if not (sig and verify_recover(load_server_public_key(str(context.run_config.get("key-dir", "keys"))),
-                                   rnd, dropped, sig, context.run_id)):
+    key_dir, sig = str(rc.get("key-dir", "keys")), str(q.get("sig", ""))
+    if not (sig and verify_recover(load_server_public_key(key_dir), rnd, dropped, sig, run)):
         raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪沒有伺服器簽章的斷線復原請求")
-    priv, pubs = load_agreement_keys(str(context.run_config.get("key-dir", "keys")), pid)
-    att_round = int(st["attested-round"]) if "attested-round" in st else -1
-    att_key = SECAGG_STATE_KEY + "-attested"
-    # 存整份名單（不存短雜湊：48 bits 的雜湊伺服器可以離線找碰撞，讓 VD 替一份名單作證、卻算進另一份）
-    att_list = str(context.state[att_key]["list"]) if att_key in context.state else ""
-    shamir = bool(context.run_config.get("secagg-shamir", False))
-    knb = int(context.run_config.get("secagg-neighbors", 0)) if shamir else 0
+    priv, pubs = load_agreement_keys(key_dir, pid)
+    shamir = bool(rc.get("secagg-shamir", False))
+    knb = int(rc.get("secagg-neighbors", 0)) if shamir else 0
     pk = SECAGG_STATE_KEY + "-present"  # 這輪在場名單（訓練時驗過、存下來的）
     if shamir and pk not in context.state:  # 沒照流程遮罩過：不當成全部在場
         raise RuntimeError(f"VD {pid} 第 {rnd} 輪沒有在場名單，拒絕復原")
-    present = set(json.loads(str(context.state[pk]["list"]))) if pk in context.state else set(range(n))
-    bind = sorted(present) if shamir else None
+    present = set(_state_list(context, pk, list(range(n))))
     # 在線＝在場名單 − 斷線名單（缺席的 VD 不會作證）；斷線名單只能是在場的 VD
     if shamir and (not set(dropped) <= present or len(present - set(dropped)) < consistency_threshold(n)):
         # 在線的少於一致性門檻：證明一定湊不滿，直接拒絕（例如 n=3 有任何一台斷線）
         raise RuntimeError(f"VD {pid} 第 {rnd} 輪在線 VD 不足一致性門檻，無法復原")
+
+    def attest(sender: int, receiver: int) -> str:
+        """sender 向 receiver 證明「我收到的斷線名單是這份」；其中一方是自己。"""
+        return consist_mac(priv, pubs[receiver if sender == pid else sender], sender, receiver, rnd, run, dropped, k=knb,
+                           present=sorted(present) if shamir else None)
+
+    def remember(revealed_round: int, attested_round: int) -> None:
+        context.state[SECAGG_STATE_KEY] = MetricRecord({"masked-round": rnd, "revealed-round": revealed_round,
+                                                        "attested-round": attested_round})
+
+    # 存整份名單（不存短雜湊：48 bits 的雜湊伺服器可以離線找碰撞，讓 VD 替一份名單作證、卻算進另一份）
+    att_key = SECAGG_STATE_KEY + "-attested"
     if consist:
         # 一致性回合：替自己收到的名單向每台 VD 做 MAC；每輪只做一次（不能替兩份名單作證）
-        if att_round == rnd:
+        if attested == rnd:
             raise RuntimeError(f"VD {pid} 第 {rnd} 輪已經證明過名單")
-        context.state[SECAGG_STATE_KEY] = MetricRecord({"masked-round": rnd, "revealed-round": int(st["revealed-round"]),
-                                                        "attested-round": rnd})
+        remember(revealed, rnd)
         context.state[att_key] = ConfigRecord({"list": json.dumps(dropped)})
-        macs = ["" if j == pid else consist_mac(priv, pubs[j], pid, j, rnd, context.run_id, dropped, k=knb, present=bind)
-                for j in range(n)]
         # 二進位傳（LPWAN 上十六進位會多一倍）
-        return Message(content=RecordDict({"secagg": ConfigRecord(
-            {"pid": pid, "macs": [bytes.fromhex(m) for m in macs]})}), reply_to=msg)
+        return _secagg_reply(msg, {"pid": pid, "macs": [b"" if j == pid else bytes.fromhex(attest(pid, j))
+                                                        for j in range(n)]})
     reply = {"pid": pid}
     if shamir:
         # 秘密分享要先過一致性回合：自己證明過同一份名單，而且湊滿 2n/3+1 份（含自己）別人對同一份名單的證明，
         # 不然惡意伺服器可以對不同 VD 說不同名單，同時拿到某台的份和它的所有成對種子
-        frm = [int(i) for i in q["attest-from"]] if "attest-from" in q else []
-        macs = [_hex(x) for x in q["attest-macs"]] if "attest-macs" in q else []
-        import hmac
+        frm = [int(i) for i in q.get("attest-from", [])]
+        macs = [_hex(x) for x in q.get("attest-macs", [])]
         ok = {i for i, m in zip(frm, macs) if i in present and i != pid and i not in dropped
-              and hmac.compare_digest(m, consist_mac(priv, pubs[i], i, pid, rnd, context.run_id, dropped, k=knb,
-                                                    present=bind))}
-        if (att_round != rnd or att_list != json.dumps(dropped) or len(frm) != len(macs)
+              and hmac.compare_digest(m, attest(i, pid))}
+        if (attested != rnd or _state_list(context, att_key, None) != dropped or len(frm) != len(macs)
                 or len(ok) + 1 < consistency_threshold(n)):
             raise RuntimeError(f"VD {pid} 第 {rnd} 輪的斷線名單沒有足夠一致的證明")
-        # 秘密分享：不直接交出自己的種子，改交出名單上在線的 VD 的份；說它斷線的那台一律不交（只給成對種子）
-        owners = [int(i) for i in q["share-owners"]] if "share-owners" in q else []
-        cts = [str(x) for x in q["share-cts"]] if "share-cts" in q else []
-        # 份只給「名單上在線」的那些 VD，而且要剛好是名單的補集（不能挑著要）
-        held = set(range(n)) if not knb else set(neighbors(pid, n, knb, rnd, context.run_id))  # 我持有誰的份
-        if len(owners) != len(cts) or sorted(owners) != sorted((held & present) - set(dropped)):
-            raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪交出斷線 VD 的份")
-        got = {i: open_share(ct, i, pid, priv, pubs, rnd, context.run_id) for i, ct in zip(owners, cts)}
-        if any(v is None for v in got.values()):
-            raise RuntimeError(f"VD {pid} 第 {rnd} 輪收到解不開的份")
-        sealed = seal_shares(got, pid, priv, pubs["server"], rnd, context.run_id)
-        reply["share-owners"], reply["shares"] = list(sealed), list(sealed.values())
-    elif bool(context.run_config.get("secagg-self-mask", True)):
-        # 雙重遮罩（沒有秘密分享）：自己在線才交出自我遮罩種子，同樣加密給伺服器
-        reply["self"] = seal_seeds({pid: self_seed(priv, pid, rnd, context.run_id).hex()}, pid, priv, pubs["server"],
-                                   rnd, context.run_id)[pid]
-    if shamir:
+        held = set(share_holders(pid, n, knb, rnd, run))  # 我持有誰的份
+
+        def hand_over(kind: str, wanted: set, whose: str, what: str) -> None:
+            """把我持有的份解開、改加密給伺服器；要求的擁有者要剛好是 wanted（不能挑著要）。"""
+            owners = [int(i) for i in q.get(f"{kind}-owners", [])]
+            cts = [str(x) for x in q.get(f"{kind}-cts", [])]
+            if len(owners) != len(cts) or sorted(owners) != sorted(wanted):
+                raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪交出{whose} VD 的{what}")
+            got = {i: open_share(ct, i, pid, priv, pubs, rnd, run, kind=kind) for i, ct in zip(owners, cts)}
+            if None in got.values():
+                raise RuntimeError(f"VD {pid} 第 {rnd} 輪收到解不開的{what}")
+            sealed = seal_shares(got, pid, priv, pubs["server"], rnd, run, kind=kind)
+            reply[f"{kind}-owners"], reply[f"{kind}s"] = list(sealed), list(sealed.values())
+
+        # 不直接交出自己的種子，改交出名單上在線的 VD 的份；說它斷線的那台一律不交（只給成對種子）
+        hand_over("share", (held & present) - set(dropped), "斷線", "份")
         # 斷線 VD 交出的是它臨時私鑰的份（不是成對種子），伺服器自己算它和每台在線 VD 的種子；
         # 擁有者要剛好是斷線名單（在線 VD 的臨時私鑰份一律不交，否則加上自我遮罩份就能解開它）
-        eo = [int(i) for i in q["eshare-owners"]] if "eshare-owners" in q else []
-        ec = [str(x) for x in q["eshare-cts"]] if "eshare-cts" in q else []
-        if len(eo) != len(ec) or sorted(eo) != sorted(held & set(dropped)):
-            raise RuntimeError(f"VD {pid} 拒絕第 {rnd} 輪交出在線 VD 的臨時私鑰份")
-        eg = {i: open_share(ct, i, pid, priv, pubs, rnd, context.run_id, kind="eshare") for i, ct in zip(eo, ec)}
-        if any(v is None for v in eg.values()):
-            raise RuntimeError(f"VD {pid} 第 {rnd} 輪收到解不開的臨時私鑰份")
-        es = seal_shares(eg, pid, priv, pubs["server"], rnd, context.run_id, kind="eshare")
-        reply["eshare-owners"], reply["eshares"] = list(es), list(es.values())
+        hand_over("eshare", held & set(dropped), "在線", "臨時私鑰份")
         seeds = {}
     else:
-        seeds = seal_seeds(reveal_seeds(pid, dropped, priv, pubs, rnd, context.run_id), pid, priv, pubs["server"],
-                           rnd, context.run_id)
-    # 所有檢查都過了才記下「這輪答過」（格式錯的請求不會耗掉唯一一次回答）
-    context.state[SECAGG_STATE_KEY] = MetricRecord({"masked-round": rnd, "revealed-round": rnd,
-                                                    "attested-round": att_round})
+        def seal(plain: dict) -> dict:
+            return seal_seeds(plain, pid, priv, pubs["server"], rnd, run)
+        if bool(rc.get("secagg-self-mask", True)):
+            # 雙重遮罩（沒有秘密分享）：自己在線才交出自我遮罩種子，同樣加密給伺服器
+            reply["self"] = seal({pid: self_seed(priv, pid, rnd, run).hex()})[pid]
+        seeds = seal(reveal_seeds(pid, dropped, priv, pubs, rnd, run))
+    remember(rnd, attested)  # 所有檢查都過了才記下「這輪答過」（格式錯的請求不會耗掉唯一一次回答）
     reply["dropped"], reply["seeds"] = list(seeds), list(seeds.values())
-    return Message(content=RecordDict({"secagg": ConfigRecord(reply)}), reply_to=msg)
+    return _secagg_reply(msg, reply)
 
 
 @app.evaluate()
@@ -548,7 +541,6 @@ def _finetune(model, d, cfg: dict, context: Context, pid: int) -> dict:
     用的是同一份私有資料，DP 時這幾步也要算進 ε（回報 ft-epsilon = 聯邦訓練 + 微調的總和）。
     """
     set_seed(cfg["seed"] + 1000 * pid + 999)
-    import copy
     base = copy.deepcopy(model)
     model.train()  # 剛評估完是 eval 模式；Opacus 要求 train 模式
     optimizer = torch.optim.SGD(model.parameters(), lr=cfg["ft_lr"])
@@ -556,9 +548,7 @@ def _finetune(model, d, cfg: dict, context: Context, pid: int) -> dict:
                          seed=cfg["seed"] + 1000 * pid + 999)
     out = {}
     if cfg["use_dp"]:
-        model, _, _, eps, _, _ = _dp_train(model, optimizer, loader, cfg, _dp_history(context),
-                                           cfg["ft_epochs"])
-        out["ft-epsilon"] = eps
+        model, _, _, out["ft-epsilon"], _, _ = _dp_train(model, optimizer, loader, cfg, _dp_history(context), cfg["ft_epochs"])
     else:
         train(model, loader, optimizer, cfg["ft_epochs"], loss=cfg["loss"], grad_clip=cfg["nodp_grad_clip"])
     out["ft-diverged"] = 0

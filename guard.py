@@ -60,7 +60,7 @@ def npy_header(data: bytes) -> tuple[tuple, np.dtype] | None:
     return tuple(shape), dtype
 
 
-def _array_record(arrays: dict) -> ArrayRecord:
+def array_record(arrays: dict) -> ArrayRecord:
     return ArrayRecord({k: Array(np.ascontiguousarray(v)) for k, v in arrays.items()})
 
 
@@ -224,7 +224,7 @@ def screen_replies(contents: list[RecordDict], rnd: int, vd_keys: dict, verify: 
                 c["arrays"], tag = prev
                 n_replayed += 1
         if tamper_rate > 0 and rng.random() < tamper_rate:
-            c["arrays"] = _array_record(tamper(arrays_of(c["arrays"]), 0.5, rng))
+            c["arrays"] = array_record(tamper(arrays_of(c["arrays"]), 0.5, rng))
             n_tampered += 1
         if AUTH in c:
             del c[AUTH]
@@ -493,7 +493,7 @@ def secure_average(contents: list[RecordDict], expected: int, revealed: dict | N
         return None
     if base:  # VD 上傳的是相對於全域模型的差值
         avg = {k: avg[k] + np.asarray(base[k], dtype=np.float64) for k in avg}
-    return _array_record({k: avg[k].astype(np.float32) for k in masked[0]})
+    return array_record({k: avg[k].astype(np.float32) for k in masked[0]})
 
 
 class GuardedStrategy(Strategy):
@@ -576,7 +576,7 @@ class GuardedStrategy(Strategy):
             q, n = quantize_update(a, a, 32, self._bc_rng)
         else:
             q, n = quantize_update(arrays_of(self._bc), a, self.download_bits, self._bc_rng)
-        self._bc_src, self._bc = a, _array_record(q)
+        self._bc_src, self._bc = a, array_record(q)
         self.download_bytes.append(n)
         return self._bc
 
@@ -752,7 +752,7 @@ class GuardedStrategy(Strategy):
                 if norms[id(m)] > limit:
                     s = limit / norms[id(m)]
                     local = arrays_of(m.content["arrays"])
-                    m.content["arrays"] = _array_record(
+                    m.content["arrays"] = array_record(
                         {k: (self._global[k] + s * (local[k] - self._global[k])).astype(np.float32) for k in local})
                     stats["n_clipped"] += 1
             stats["clipped"] = ";".join(sorted(str(int(m.content["metrics"]["partition-id"]))
