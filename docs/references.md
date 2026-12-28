@@ -38,7 +38,7 @@
 
 ## 5G 與行動通訊
 
-19. ITU-R (2017). *Minimum requirements related to technical performance for IMT-2020 radio interface(s)*（Report ITU-R M.2410-0）。——`scripts/fiveg_budget.py` 的 5G 速率與延遲假設。
+19. ITU-R (2017, November). *Minimum requirements related to technical performance for IMT-2020 radio interface(s)*（Report ITU-R M.2410-0）。——`scripts/fiveg_budget.py` 的 5G 速率與延遲假設：第 4.3 節使用者體驗速率（Dense Urban，下行 100／上行 50 Mbit/s）、第 4.7.1 節使用者平面延遲（eMBB 4 ms、URLLC 1 ms，無負載小封包）、第 4.8 節連線密度每平方公里 100 萬台。
 20. LoRa Alliance (2017). *LoRaWAN 1.1 Specification*. ——LoRa 對照組（`scripts/lpwan_budget.py`）。
 21. ETSI (2016). *Mobile Edge Computing (MEC); Framework and Reference Architecture*（ETSI GS MEC 003）。——兩層聚合 MEC 架構（`mec.py`）。
 
@@ -53,11 +53,11 @@
 
 ## 第 3 節「5G 行動通訊導入方式」新增（2026-12-28）
 
-> 編號接在 24 之後，`docs/report_section3_5g.md` 用的就是這些編號。版本與發布日期放進 Word 前請再核對。
+> 編號接在 24 之後，`docs/report_section3_5g.md` 用的就是這些編號。2026-12-28 已在 itu.int、etsi.org 官方文件核對標題、版本與日期；第 19 條同時核對。
 
-25. ITU-R (2015). *IMT Vision – Framework and overall objectives of the future development of IMT for 2020 and beyond*（Recommendation ITU-R M.2083-0）。——5G 三種使用情境 eMBB／mMTC／URLLC。
-26. ITU-R (2008). *Requirements related to technical performance for IMT-Advanced radio interface(s)*（Report ITU-R M.2134）。——4G 使用者平面延遲需求 10 ms，與 5G 比較用。
-27. 3GPP. *System architecture for the 5G System (5GS)*（TS 23.501，Release 15 起）。——網路切片、邊緣運算在 5G 核心網路的架構。
-28. 3GPP. *Security architecture and procedures for 5G system*（TS 33.501，Release 15 起）。——5G-AKA 認證與用戶身分保護（SUCI）。
+25. ITU-R (2015, September). *IMT Vision – Framework and overall objectives of the future development of IMT for 2020 and beyond*（Recommendation ITU-R M.2083-0）。——5G 三種使用情境 eMBB／mMTC／URLLC。
+26. ITU-R (2008). *Requirements related to technical performance for IMT-Advanced radio interface(s)*（Report ITU-R M.2134）。——第 4.5.2 節：4G 使用者平面延遲需求為無負載時小於 10 ms，與 5G 比較用。
+27. 3GPP (2020). *System architecture for the 5G System (5GS)*（3GPP TS 23.501 V15.11.0, Release 15；ETSI TS 123 501 V15.11.0, 2020-10）。——第 5.13 節邊緣運算、第 5.15 節網路切片。
+28. 3GPP (2020). *Security architecture and procedures for 5G System*（3GPP TS 33.501 V15.9.0, Release 15；ETSI TS 133 501 V15.9.0, 2020-08）。——第 6.1.3.2 節 5G AKA、第 6.12 節用戶身分保護（SUCI）。
 
 第 3 節同時引用既有的 1、9、12、14、15、19、20、21、22。

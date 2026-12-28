@@ -62,7 +62,7 @@
 
 ## 3.4　為何選用 5G
 
-表 3.3 是用 `scripts/fiveg_budget.py` 估算的每輪通訊時間（32 台 VD、伺服器逐台下發）。5G 用 ITU-R M.2410 [19] 的最低需求（使用者體驗速率上行 50 Mbit/s、下行 100 Mbit/s，使用者平面延遲 eMBB 4 ms、URLLC 1 ms），講義也提醒這只是特定條件下的無線段數字，所以另外加一個「基地台壅塞到只剩 1 Mbit/s」的假設情境看最壞情況。LoRaWAN [20] 用專案裡 `lpwan_budget.py` 的空中時間公式，含 1% 工作週期限制。
+表 3.3 是用 `scripts/fiveg_budget.py` 估算的每輪通訊時間（32 台 VD、伺服器逐台下發）。5G 用 ITU-R M.2410 [19] 的最低需求（Dense Urban 測試環境的使用者體驗速率上行 50 Mbit/s、下行 100 Mbit/s；無負載、小封包時的使用者平面延遲 eMBB 4 ms、URLLC 1 ms），講義也提醒這只是特定條件下的無線段數字，所以另外加一個「基地台壅塞到只剩 1 Mbit/s」的假設情境看最壞情況。LoRaWAN [20] 用專案裡 `lpwan_budget.py` 的空中時間公式，含 1% 工作週期限制。
 
 表 3.3　每輪聯邦學習的通訊時間估算
 
@@ -77,7 +77,7 @@
 和其他選項比較：
 
 - **LoRaWAN**：省電、涵蓋廣，但頻寬太小，就算把模型量化到 4 位元、用最快的 SF7，一輪也要 10 分鐘，做不到每 5 分鐘更新一次。
-- **4G LTE**：以這個資料量來說 4G 其實也傳得動，速率不是關鍵差別。選 5G 是因為：(1) mMTC 的連線密度需求是每平方公里 100 萬台（M.2410），整條國道加上未來的路口攝影機、車輛會比較有餘裕；(2) 網路切片可以讓預測推播和一般流量隔離；(3) 5G 在架構上就把邊緣運算放進核心網路設計，MEC 比較容易部署在基地台旁邊；(4) URLLC 使用者平面延遲 1 ms，4G（IMT-Advanced，ITU-R M.2134 [26]）的需求是 10 ms。
+- **4G LTE**：以這個資料量來說 4G 其實也傳得動，速率不是關鍵差別。選 5G 是因為：(1) mMTC 的連線密度需求是每平方公里 100 萬台（M.2410 [19] 第 4.8 節），整條國道加上未來的路口攝影機、車輛會比較有餘裕；(2) 網路切片可以讓預測推播和一般流量隔離；(3) 5G 在架構上就把邊緣運算放進核心網路設計，MEC 比較容易部署在基地台旁邊；(4) URLLC 使用者平面延遲需求是 1 ms，4G（IMT-Advanced）的需求是無負載時小於 10 ms（ITU-R M.2134 [26] 第 4.5.2 節）。
 - **光纖**：頻寬和穩定度最好，但每支 VD 都要拉線，新增點位或施工路段臨時設點比較麻煩。比較合理的是讓 MEC 到交控中心的回程走光纖，VD 到 MEC 這段用 5G。
 
 不過這裡要強調，端到端的瓶頸其實不在無線段。預測推播 224 B 在 5G eMBB 只要 4.0 ms（URLLC 1.0 ms），但目前從開放資料平台抓最新的 5 分鐘資料，中位數要等 4.2 分鐘、最久 7.2 分鐘（實測，見 README 第 5 節與即時預測一節）。實際部署時如果讓 VD 經 5G 直接把資料送到 MEC 推論，就能省下這段等待，「預測下一個 5 分鐘」才真的是提前 5 分鐘（這是推論，還沒有實測）。
@@ -116,7 +116,7 @@
 
 [15] Josefsson, S., & Liusvaara, I. (2017). Edwards-curve digital signature algorithm (EdDSA) (RFC 8032).
 
-[19] ITU-R (2017). Minimum requirements related to technical performance for IMT-2020 radio interface(s) (Report ITU-R M.2410-0).
+[19] ITU-R (2017, November). Minimum requirements related to technical performance for IMT-2020 radio interface(s) (Report ITU-R M.2410-0).
 
 [20] LoRa Alliance (2017). LoRaWAN 1.1 Specification.
 
@@ -124,10 +124,10 @@
 
 [22] 大同大學智慧物聯網實務課程講義：Lecture 7 行動通訊、智慧交通（115 學年度第 1 學期，TronClass）。
 
-[25] ITU-R (2015). IMT Vision – Framework and overall objectives of the future development of IMT for 2020 and beyond (Recommendation ITU-R M.2083-0).
+[25] ITU-R (2015, September). IMT Vision – Framework and overall objectives of the future development of IMT for 2020 and beyond (Recommendation ITU-R M.2083-0).
 
 [26] ITU-R (2008). Requirements related to technical performance for IMT-Advanced radio interface(s) (Report ITU-R M.2134).
 
-[27] 3GPP. System architecture for the 5G System (5GS) (TS 23.501, Release 15 起).
+[27] 3GPP (2020). System architecture for the 5G System (5GS) (3GPP TS 23.501 V15.11.0, Release 15; ETSI TS 123 501 V15.11.0, 2020-10).
 
-[28] 3GPP. Security architecture and procedures for 5G system (TS 33.501, Release 15 起).
+[28] 3GPP (2020). Security architecture and procedures for 5G System (3GPP TS 33.501 V15.9.0, Release 15; ETSI TS 133 501 V15.9.0, 2020-08).
