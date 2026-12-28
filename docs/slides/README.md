@@ -26,6 +26,7 @@
 
 ## 版本
 
+- 2026-12-28 第 3 版（目前）：台灣華語語音 MediaTek Breeze2-VITS（HuggingFace，離線），再用 OpenVoice V2 音色轉換器轉成男聲（參考音色取自第 2 版男聲），語速 ×1.086，影片 10:18，燒錄字幕並另附 SRT（字幕用原講稿）。流程：`gen_audio_tw.py` → `TARGET=618 PAD=1.0 PAUSE_SCALE=0.8 assemble_tw.py` → `AUDIO_DIR=…/audio_tw PAD=1.0 build_video.py` → ffmpeg subtitles 燒錄。台灣模型不會念英文，`norm_tw.py` 把縮寫改成中文說法（VD→偵測器、MEC→邊緣節點、5G→五基等），所以字幕和念法有少數不同。OpenVoice 需改 `openvoice/api.py` 第 103 行，把 enable_watermark 從傳給父類別的參數拿掉。
 - 2026-12-28 第 2 版（目前）：男聲（Kokoro v1.1-zh 第 70 號聲音）、語速 1.55 倍，影片 10:13。`AUDIO_DIR=... SID=70 SPEED=1.55 PAUSE_SCALE=0.7 python3 scripts/slides/gen_audio.py`，再 `PAD=1.2 python3 scripts/slides/build_video.py`。
 - 第 1 版：女聲（第 45 號）、原速，影片 14:20。
 
