@@ -12,6 +12,7 @@
 | 5.3 節補充草稿（未放進 Word） | `docs/report_5_3_draft.md` |
 | 期末書面報告第 3 節「5G 行動通訊導入方式」全文、圖 3.1、Word 檔（2026-12-28） | `docs/report_section3_5g.md`、`docs/figures/fig3_1_5g_architecture.png`、`docs/reports/section3_5g_2026-12-28/`、`scripts/draw_5g_architecture.py`、`scripts/section_md_to_docx.py` |
 | 期末書面報告完整版 1～4 節（2026-12-28）：應用情境、核心技術與實作成果（含截圖與說明）、5G、參考文獻（依全文引用順序重編 26 條） | 原稿 `docs/final_report_s12.md`（1、2 節）＋`docs/report_section3_5g.md`（3 節）；組合後 `docs/final_report.md`；Word 由 `REPORT_NAME=… REPORT_ID=… python scripts/build_final_report.py <out.docx>` 產生（姓名、學號不進 repo，Word 檔放 Claude Duet 專案檔案）；新圖 `docs/figures/report_vd_split.png`（`scripts/plot_report_data_split.py`，資料取自 `data/vd-28d` 分支） |
+| 期末簡報（16 頁）與 AI 配音講解影片的產生程式、講稿（2026-12-28；成品 pptx／PDF／MP4 在 Claude Duet 專案資料夾，不進公開 repo） | `docs/slides/`、`scripts/slides/` |
 | MEC 兩層聚合實驗結果（12 組） | `docs/reports/mec_2026-12-21/` |
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
 | 國道 3 號、國 1 全部 471 台、三種模型比較（2026-12-22） | `docs/road_n3_eval.md`、`docs/reports/roads_2026-12-22/`、`scripts/road_model_compare.py` |
