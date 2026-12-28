@@ -6,10 +6,11 @@
 |---|---|
 | 期末專題要求檢查表 | `docs/final_project_checklist.md` |
 | Demo 流程 | `docs/demo_script.md` |
-| 參考文獻草稿（年份、會議未核對） | `docs/references.md` |
+| 參考文獻草稿（年份、會議未核對；12-28 加第 25～28 條 5G 規格） | `docs/references.md` |
 | 資安 Demo 紀錄 | `docs/reports/security_demo_2026-12-21/` |
 | 桌機實跑 Demo 截圖、2.2 節圖說、錄影檢查表（2026-12-22） | `docs/reports/final_demo_2026-12-22/` |
 | 5.3 節補充草稿（未放進 Word） | `docs/report_5_3_draft.md` |
+| 期末書面報告第 3 節「5G 行動通訊導入方式」全文、圖 3.1、Word 檔（2026-12-28） | `docs/report_section3_5g.md`、`docs/figures/fig3_1_5g_architecture.png`、`docs/reports/section3_5g_2026-12-28/`、`scripts/draw_5g_architecture.py`、`scripts/section_md_to_docx.py` |
 | MEC 兩層聚合實驗結果（12 組） | `docs/reports/mec_2026-12-21/` |
 | 全線多時段評估（原 claude/nationwide-eval） | `docs/nationwide_eval.md`、`docs/reports/nationwide_2026-12-21/`、`scripts/nationwide_eval.py` |
 | 國道 3 號、國 1 全部 471 台、三種模型比較（2026-12-22） | `docs/road_n3_eval.md`、`docs/reports/roads_2026-12-22/`、`scripts/road_model_compare.py` |

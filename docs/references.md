@@ -50,3 +50,14 @@
 
 23. 本專案程式碼：austenjuan2222/UnivProject（GitHub）。
 24. 圖表：`docs/figures/*.png` 皆由本專案 `scripts/plot_*.py` 產生，非引用他人圖表。
+
+## 第 3 節「5G 行動通訊導入方式」新增（2026-12-28）
+
+> 編號接在 24 之後，`docs/report_section3_5g.md` 用的就是這些編號。版本與發布日期放進 Word 前請再核對。
+
+25. ITU-R (2015). *IMT Vision – Framework and overall objectives of the future development of IMT for 2020 and beyond*（Recommendation ITU-R M.2083-0）。——5G 三種使用情境 eMBB／mMTC／URLLC。
+26. ITU-R (2008). *Requirements related to technical performance for IMT-Advanced radio interface(s)*（Report ITU-R M.2134）。——4G 使用者平面延遲需求 10 ms，與 5G 比較用。
+27. 3GPP. *System architecture for the 5G System (5GS)*（TS 23.501，Release 15 起）。——網路切片、邊緣運算在 5G 核心網路的架構。
+28. 3GPP. *Security architecture and procedures for 5G system*（TS 33.501，Release 15 起）。——5G-AKA 認證與用戶身分保護（SUCI）。
+
+第 3 節同時引用既有的 1、9、12、14、15、19、20、21、22。
