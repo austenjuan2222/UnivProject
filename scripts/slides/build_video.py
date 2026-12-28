@@ -3,11 +3,11 @@ sys.path.insert(0, "/home/claude/scripts")
 import term
 from term import make_clip, tables
 
-W = "/home/claude/work"; A = f"{W}/audio"; V = f"{W}/video"; os.makedirs(V, exist_ok=True)
+W = "/home/claude/work"; A = os.environ.get("AUDIO_DIR", f"{W}/audio"); V = os.environ.get("VIDEO_DIR", f"{W}/video"); os.makedirs(V, exist_ok=True)
 REPO = "/home/claude/univproject/"
 dur = json.load(open(f"{A}/dur.json"))
 FONT = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"
-PAD = 0.6
+PAD = float(os.environ.get("PAD", "0.6"))
 
 def run(*a): subprocess.run(list(a), check=True)
 
@@ -77,6 +77,6 @@ for i in range(1, 17):
         segs.append(f"{V}/{key}_demo.mp4"); t += d
     times[key] = [round(start, 1), round(t, 1)]
     print(key, round(t, 1), flush=True)
-concat(segs, f"{W}/final.mp4")
-json.dump(times, open(f"{W}/times.json", "w"), indent=1)
+concat(segs, os.environ.get("OUT", f"{W}/final.mp4"))
+json.dump(times, open(os.environ.get("TIMES", f"{W}/times.json"), "w"), indent=1)
 print("total", round(t, 1))

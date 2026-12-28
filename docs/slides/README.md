@@ -24,6 +24,11 @@
 
 終端機畫面是把真實輸出排成終端機樣式動畫，數字沒有改動。
 
+## 版本
+
+- 2026-12-28 第 2 版（目前）：男聲（Kokoro v1.1-zh 第 70 號聲音）、語速 1.55 倍，影片 10:13。`AUDIO_DIR=... SID=70 SPEED=1.55 PAUSE_SCALE=0.7 python3 scripts/slides/gen_audio.py`，再 `PAD=1.2 python3 scripts/slides/build_video.py`。
+- 第 1 版：女聲（第 45 號）、原速，影片 14:20。
+
 ## 重做步驟（雲端環境路徑，桌機要自行調整）
 
 ```bash
